@@ -14,6 +14,7 @@ use super::plan::Snapshot;
 use super::remote::{Remote, Stop, fetch_each, lost, retried};
 use super::{Paused, SyncError, SyncSummary, pause};
 use crate::db::Database;
+use crate::db::accounts::AccountRowId;
 use crate::db::mailboxes::{self, MailboxId, Uid, UidValidity};
 use crate::db::messages;
 use crate::imap::{FetchRequest, FetchedMessage, ImapError, MailSource, MailboxName, UidSet};
@@ -23,7 +24,7 @@ use crate::imap::{FetchRequest, FetchedMessage, ImapError, MailSource, MailboxNa
 pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     database: &mut Database,
     remote: &mut Remote<S, C>,
-    gmail: bool,
+    (account, gmail): (AccountRowId, bool),
     folders: &[Snapshot],
     changed: &mut BTreeSet<MailboxId>,
     summary: &mut SyncSummary,
@@ -37,7 +38,7 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
         if changed.contains(&folder.id) {
             continue;
         }
-        pause(database, &taken, between).await?;
+        pause(database, account, &taken, between).await?;
         let uids: Vec<Uid> = snapshot
             .stored
             .intersection(&snapshot.listed)
@@ -54,7 +55,7 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
         let answers = match answers {
             Ok(Some(answers)) => Ok(answers),
             Ok(None) => {
-                let between = async || pause(database, &taken, between).await;
+                let between = async || pause(database, account, &taken, between).await;
                 every_one(remote, gmail, snapshot, &uids, between).await
             }
             Err(stop) => Err(stop),

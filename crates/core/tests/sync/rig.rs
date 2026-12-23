@@ -175,6 +175,24 @@ impl Client {
         }
     }
 
+    /// Another account of the same database, on a connection of its own.
+    pub fn another_account(&self) -> Self {
+        let mut other = self.open_again();
+        other.account = accounts::insert(
+            other.database.connection(),
+            &NewAccount {
+                uuid: AccountId::random().expect("a random id"),
+                kind: AccountKind::Imap,
+                host: "localhost".to_owned(),
+                port: NonZeroU16::new(993).expect("non-zero"),
+                login: "second@example.test".to_owned(),
+                limit: SyncLimit::Full,
+            },
+        )
+        .expect("add the account");
+        other
+    }
+
     /// The same account in the same data directory, as another process would open it.
     pub fn open_again(&self) -> Self {
         let database = Database::open(self.directory.path(), self.secrets.as_ref())

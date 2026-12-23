@@ -140,7 +140,12 @@ pub fn drafts_store(subjects: &[&str]) -> Store {
 }
 
 pub fn store_with(subjects: &[&str]) -> Store {
-    let mut store = Store::new(USER, PASSWORD);
+    store_of(USER, subjects)
+}
+
+/// [`store_with`] for another login.
+pub fn store_of(login: &str, subjects: &[&str]) -> Store {
+    let mut store = Store::new(login, PASSWORD);
     store.add_folder(Folder::new("INBOX"));
     for subject in subjects {
         store.add("INBOX", Message::plain(subject, "weekly"));
@@ -249,10 +254,18 @@ impl Daemon {
     }
 
     pub fn add_on(&self, port: u16) -> AccountInfo {
+        self.add_login(port, USER)
+    }
+
+    pub fn add_as(&self, server: &Server, login: &str) -> AccountInfo {
+        self.add_login(server.port(), login)
+    }
+
+    fn add_login(&self, port: u16, login: &str) -> AccountInfo {
         let request = Request::AccountAdd {
             host: "localhost".to_owned(),
             port: NonZeroU16::new(port).expect("a port"),
-            login: USER.to_owned(),
+            login: login.to_owned(),
             password: Password::new(PASSWORD.to_owned()),
         };
         match self.call(Role::User, &request) {
@@ -268,7 +281,7 @@ impl Daemon {
         let responses = session.until_done();
         let finished = responses
             .iter()
-            .any(|response| matches!(response, Response::SyncFinished(_)));
+            .any(|response| matches!(response, Response::SyncFinished { .. }));
         let failed = responses
             .iter()
             .any(|response| matches!(response, Response::AccountFailed { .. }));
@@ -277,6 +290,7 @@ impl Daemon {
 
     pub fn search(&self, role: Role, max: Option<u32>) -> SearchResults {
         let request = Request::Search {
+            account: None,
             text: "weekly".to_owned(),
             from: None,
             max,
@@ -337,6 +351,7 @@ impl Drop for Daemon {
 
 pub fn sync_request() -> Request {
     Request::Sync {
+        account: None,
         limit: None,
         allow_mass_delete: false,
     }

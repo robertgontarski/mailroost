@@ -1,6 +1,6 @@
 //! `search`: what the daemon finds in the stored mail.
 
-use mailroost_daemon::protocol::{Request, Response, SearchResults};
+use mailroost_daemon::protocol::{AccountChoice, Request, Response, SearchResults};
 
 use crate::args::SearchArgs;
 use crate::connection::{self, Daemon};
@@ -11,6 +11,7 @@ use crate::{Context, Exit};
 
 pub(crate) fn run(context: &mut Context<'_>, arguments: &SearchArgs) -> Result<Exit, Failure> {
     let request = Request::Search {
+        account: arguments.account.map(AccountChoice::Number),
         text: arguments.text.clone().unwrap_or_default(),
         from: arguments.from.clone(),
         max: arguments.max.map(|max| max.get()),

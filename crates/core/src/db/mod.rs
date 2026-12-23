@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod actions;
 mod error;
 mod files;
 mod key;
@@ -13,6 +14,7 @@ pub mod words;
 
 use std::fmt::Write as _;
 use std::path::{self, Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
@@ -22,6 +24,12 @@ use crate::secret_store::{Secret, SecretStore};
 pub use error::DbError;
 
 const FILE_NAME: &str = "mailroost.db";
+// why: how long a write waits for the one ahead of it. A download batch held the database for up to
+// why: 2 s, with megabytes of text in it. Removing 1000 mails of 2 kB, the most a folder loses without
+// why: consent, took 4 s, and 12 s in a debug build. A larger removal that the user allows, or one of
+// why: very large mails, takes minutes, which no wait should cover: the other write then fails as
+// why: busy and can be made again
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The encrypted database, opened, verified and migrated.
 #[derive(Debug)]
@@ -77,6 +85,7 @@ fn connect(path: &Path, key: &Secret) -> Result<Connection, DbError> {
     // why: without SQLITE_OPEN_CREATE only `files::create_database` can bring the file into being
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = Connection::open_with_flags(path, flags)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
     // why: closing a rejected database must not move its write-ahead log into the file
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // why: SQLCipher writes its own diagnostics to stderr or the system log, past our error type

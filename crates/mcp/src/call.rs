@@ -5,8 +5,8 @@ use std::path::Path;
 
 use mailroost_daemon::client::{Client, ClientError};
 use mailroost_daemon::protocol::{
-    AccountInfo, DEFAULT_RESULTS, FailureKind, FoundMessage, MAX_RESULTS, Request, Response, Role,
-    SCHEMA, SearchResults, ShownMessage,
+    AccountChoice, AccountInfo, DEFAULT_RESULTS, FailureKind, FoundMessage, MAX_RESULTS, Request,
+    Response, Role, SCHEMA, SearchResults, ShownMessage,
 };
 use rmcp::model::{CallToolResult, JsonObject};
 use serde::Serialize;
@@ -139,6 +139,9 @@ impl From<FoundMessage> for FoundEntry {
 }
 
 async fn search_messages(socket: &Path, arguments: &Arguments) -> Result<String, String> {
+    let account = arguments
+        .string("account")?
+        .filter(|account| !account.trim().is_empty());
     let text = arguments.string("text")?.unwrap_or_default();
     let from = arguments
         .string("from")?
@@ -148,12 +151,15 @@ async fn search_messages(socket: &Path, arguments: &Arguments) -> Result<String,
     if text.trim().is_empty() && from.is_none() {
         return Err("give `text` with words to find, or `from` with a sender's address".to_owned());
     }
+    // why: a cursor of one choice of accounts must not go on with the results of another
+    let scope = account.map(hash_of);
     let after = cursor
-        .map(|cursor| cursor.parse::<i64>().map_err(|_| BAD_CURSOR.to_owned()))
+        .map(|cursor| after_cursor(cursor, scope).ok_or_else(|| BAD_CURSOR.to_owned()))
         .transpose()?;
 
     let mut client = connect(socket).await?;
     let request = Request::Search {
+        account: account.map(|account| AccountChoice::Address(account.to_owned())),
         text: text.to_owned(),
         from: from.map(str::to_owned),
         max: Some(max.unwrap_or(DEFAULT_RESULTS)),
@@ -175,11 +181,24 @@ async fn search_messages(socket: &Path, arguments: &Arguments) -> Result<String,
         }
     };
     let entries: Vec<FoundEntry> = results.into_iter().skip(start).map(Into::into).collect();
-    found(truncated, &entries)
+    found(truncated, &entries, scope)
+}
+
+/// The number of the last message of the part before; `None` for a cursor that was made for another
+/// `account`.
+fn after_cursor(cursor: &str, scope: Option<u64>) -> Option<i64> {
+    let (id, bound) = match cursor.split_once('.') {
+        None => (cursor, None),
+        Some((id, bound)) => (id, Some(u64::from_str_radix(bound, 16).ok()?)),
+    };
+    if bound != scope {
+        return None;
+    }
+    id.parse().ok()
 }
 
 /// As many of the entries as fit.
-fn found(truncated: bool, entries: &[FoundEntry]) -> Result<String, String> {
+fn found(truncated: bool, entries: &[FoundEntry], scope: Option<u64>) -> Result<String, String> {
     let page = |count: usize| {
         let shown = &entries[..count];
         let more = count < entries.len();
@@ -199,10 +218,10 @@ fn found(truncated: bool, entries: &[FoundEntry]) -> Result<String, String> {
         result::fitting(&Found {
             schema: SCHEMA,
             truncated,
-            next_cursor: shown
-                .last()
-                .filter(|_| more)
-                .map(|last| last.message.id.to_string()),
+            next_cursor: shown.last().filter(|_| more).map(|last| match scope {
+                None => last.message.id.to_string(),
+                Some(scope) => format!("{}.{scope:016x}", last.message.id),
+            }),
             note: (!notes.is_empty()).then(|| notes.join(" ")),
             results: shown,
         })

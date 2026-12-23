@@ -26,7 +26,7 @@
 mod download;
 mod error;
 mod folders;
-pub(crate) mod lock;
+mod lock;
 mod message;
 mod plan;
 mod quick;
@@ -35,6 +35,7 @@ mod remote;
 mod removal;
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::ops::ControlFlow;
 
 use crate::db::Database;
@@ -166,9 +167,10 @@ impl From<FailureCode> for QueueErrorCode {
     }
 }
 
-/// A full run between two batches, with nothing in flight and the lock still held.
+/// A full run between two batches, with nothing in flight and the lock of its account still held.
 pub struct Paused<'a> {
     database: &'a mut Database,
+    account: AccountRowId,
     // why: the full run downloads these itself, and fails when another pass took one off the queue
     taken: &'a BTreeMap<MailboxUid, Option<i64>>,
 }
@@ -182,22 +184,37 @@ impl Paused<'_> {
         self.database
     }
 
-    /// [`quick_sync_account`] under the lock of the paused run, for this or any other account.
+    /// The lock a write for `account` needs beside the one the paused run holds.
+    pub(crate) fn lock_for(&self, account: AccountRowId) -> Result<Option<File>, SyncError> {
+        (account != self.account)
+            .then(|| lock_account(self.database, account))
+            .transpose()
+    }
+
+    /// [`quick_sync_account`] from inside the paused run: for its own account under the lock it
+    /// holds, for any other under the lock of that one.
     pub async fn quick_sync<S: MailSource>(
         &mut self,
         account: AccountRowId,
         connect: impl AsyncFnMut() -> Result<S, ImapError>,
     ) -> Result<QuickSummary, SyncError> {
+        let _lock = self.lock_for(account)?;
         quick::run(self.database, account, connect, self.taken).await
     }
 }
 
 async fn pause(
     database: &mut Database,
+    account: AccountRowId,
     taken: &BTreeMap<MailboxUid, Option<i64>>,
     between: &mut impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
 ) -> Result<(), SyncError> {
-    match between(Paused { database, taken }).await {
+    let paused = Paused {
+        database,
+        account,
+        taken,
+    };
+    match between(paused).await {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => Err(SyncError::Stopped),
     }
@@ -210,23 +227,29 @@ fn find_account(database: &Database, account: AccountRowId) -> Result<Account, S
         .ok_or(SyncError::UnknownAccount)
 }
 
+/// Excludes every other pass over this account, in this process or another.
+pub(crate) fn lock_account(database: &Database, account: AccountRowId) -> Result<File, SyncError> {
+    lock::acquire(database.directory(), &find_account(database, account)?.uuid)
+}
+
 /// Downloads the mail that arrived in the synchronized folders of the account, and on plain IMAP
 /// takes over changed flags. Removes nothing. Nothing changes on the server.
 ///
-/// `connect` is as for [`sync_account`], and the two exclude each other through the same lock.
+/// `connect` is as for [`sync_account`], and the two exclude each other for one account.
 pub async fn quick_sync_account<S: MailSource>(
     database: &mut Database,
     account: AccountRowId,
     connect: impl AsyncFnMut() -> Result<S, ImapError>,
 ) -> Result<QuickSummary, SyncError> {
-    let _lock = lock::acquire(database.directory())?;
+    let _lock = lock_account(database, account)?;
     quick::run(database, account, connect, &BTreeMap::new()).await
 }
 
 /// Brings the stored mail of the account up to date with the server. Nothing changes on the server.
 ///
 /// `connect` returns a logged-in source; it is called again after every failed request, because a
-/// failure closes the session. Only one run per data directory can be active.
+/// failure closes the session. Only one run per account can be active in a data directory; runs of
+/// different accounts, each on a connection of its own, go on side by side.
 pub async fn sync_account<S: MailSource>(
     database: &mut Database,
     account: AccountRowId,
@@ -249,7 +272,8 @@ pub async fn sync_account_pausing<S: MailSource>(
     mut progress: impl FnMut(Progress),
     mut between: impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
 ) -> Result<SyncSummary, SyncError> {
-    let _lock = lock::acquire(database.directory())?;
+    let _lock = lock_account(database, account)?;
+    // why: read again under the lock, as a run that just ended may have changed the limit
     let account = find_account(database, account)?;
     let gmail = account.kind == AccountKind::Gmail;
 
@@ -280,7 +304,7 @@ pub async fn sync_account_pausing<S: MailSource>(
     let compared = refresh::run(
         database,
         &mut remote,
-        gmail,
+        (account.row_id, gmail),
         &planned.folders,
         &mut changed,
         &mut summary,

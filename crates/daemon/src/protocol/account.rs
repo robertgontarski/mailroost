@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU16;
 
-use mailroost_core::db::accounts::{self, Account};
+use mailroost_core::db::accounts::{self, Account, AgentLevel};
 use mailroost_core::db::mailboxes::MailboxRole;
 use mailroost_core::secret_store::Secret;
 use mailroost_core::sync;
@@ -45,7 +45,53 @@ pub struct AccountInfo {
     pub host: String,
     pub port: NonZeroU16,
     pub login: String,
+    /// Agents may at least read the mail.
     pub agent_access: bool,
+    pub agent_level: AccessLevel,
+    pub agent_organize: bool,
+}
+
+/// What agents may do with an account. Each level contains the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessLevel {
+    /// The account and its mail are hidden from agents.
+    Off,
+    Read,
+    Draft,
+    Send,
+}
+
+/// How a request names one account. It has no `Debug`, as it can hold an address.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountChoice {
+    /// The number a person knows it by; refused for an agent.
+    Number(i64),
+    /// The login of the account.
+    Address(String),
+}
+
+impl From<AgentLevel> for AccessLevel {
+    fn from(level: AgentLevel) -> Self {
+        match level {
+            AgentLevel::None => Self::Off,
+            AgentLevel::Read => Self::Read,
+            AgentLevel::Draft => Self::Draft,
+            AgentLevel::Send => Self::Send,
+        }
+    }
+}
+
+impl From<AccessLevel> for AgentLevel {
+    fn from(level: AccessLevel) -> Self {
+        match level {
+            AccessLevel::Off => Self::None,
+            AccessLevel::Read => Self::Read,
+            AccessLevel::Draft => Self::Draft,
+            AccessLevel::Send => Self::Send,
+        }
+    }
 }
 
 /// A folder on the server, and what synchronization does with it.
@@ -97,7 +143,9 @@ impl From<Account> for AccountInfo {
             host: account.host,
             port: account.port,
             login: account.login,
-            agent_access: account.agent_access,
+            agent_access: account.agent_level >= AgentLevel::Read,
+            agent_level: account.agent_level.into(),
+            agent_organize: account.agent_organize,
         }
     }
 }

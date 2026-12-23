@@ -3,7 +3,7 @@
 use mailroost_testkit::{FakeServer, Message};
 use serde_json::{Value, json};
 
-use crate::rig::{Daemon, Mcp, inbox};
+use crate::rig::{Daemon, Mcp, USER, inbox, inbox_of};
 
 fn mail(subject: &str, identifying_headers: &str) -> Message {
     Message::new(format!(
@@ -158,4 +158,87 @@ fn with_no_open_account_the_list_says_how_to_open_one_as_with_no_account_at_all(
         "{hint}"
     );
     assert_eq!(closed_answers[1].json()["results"], json!([]));
+}
+
+#[test]
+fn a_search_in_a_closed_account_is_answered_byte_for_byte_like_one_in_an_unknown_account() {
+    const SECOND: &str = "second@example.test";
+    let open = FakeServer::start(inbox([mail("visible", "Message-ID: <a@example.test>")]));
+    let closed = FakeServer::start(inbox_of(
+        SECOND,
+        [mail("secret", "Message-ID: <b@example.test>")],
+    ));
+    let (daemon, accounts) = Daemon::with_logins(&[(&open, USER), (&closed, SECOND)]);
+    daemon.agent_access(accounts[0], true);
+
+    let [of_closed, of_unknown] = [SECOND, "nobody@example.test"].map(|account| {
+        let mut mcp = Mcp::connect(&daemon);
+        let line = mcp
+            .call(
+                "search_messages",
+                &json!({"text": "weekly", "account": account}),
+            )
+            .line;
+        mcp.close();
+        line
+    });
+    let mut mcp = Mcp::connect(&daemon);
+    let of_open = mcp
+        .call(
+            "search_messages",
+            &json!({"text": "weekly", "account": USER}),
+        )
+        .json();
+
+    assert_eq!(of_closed, of_unknown);
+    assert!(
+        of_closed.contains("no account with this address"),
+        "{of_closed}"
+    );
+    let subjects: Vec<&Value> = of_open["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|found| &found["untrusted_content"]["subject"])
+        .collect();
+    assert_eq!(subjects, [&json!("visible")]);
+    mcp.close();
+}
+
+#[test]
+fn a_search_that_names_an_open_account_finds_only_its_mail() {
+    const SECOND: &str = "second@example.test";
+    let first = FakeServer::start(inbox([mail(
+        "of-the-first",
+        "Message-ID: <a@example.test>",
+    )]));
+    let second = FakeServer::start(inbox_of(
+        SECOND,
+        [mail("of-the-second", "Message-ID: <b@example.test>")],
+    ));
+    let (daemon, accounts) = Daemon::with_logins(&[(&first, USER), (&second, SECOND)]);
+    for account in accounts {
+        daemon.agent_access(account, true);
+    }
+    let mut mcp = Mcp::connect(&daemon);
+    let mut subjects = |arguments: Value| {
+        let found = mcp.call("search_messages", &arguments).json();
+        let mut subjects: Vec<String> = found["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|found| found["untrusted_content"]["subject"].to_string())
+            .collect();
+        subjects.sort();
+        subjects
+    };
+
+    let of_first = subjects(json!({"text": "weekly", "account": USER}));
+    let of_second = subjects(json!({"text": "weekly", "account": SECOND}));
+    let of_both = subjects(json!({"text": "weekly"}));
+
+    assert_eq!(of_first, ["\"of-the-first\""]);
+    assert_eq!(of_second, ["\"of-the-second\""]);
+    assert_eq!(of_both, ["\"of-the-first\"", "\"of-the-second\""]);
+    mcp.close();
 }

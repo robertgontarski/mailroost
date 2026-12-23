@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mailroost_core::db::messages::{self, Address, AddressRole, MessageText};
-use mailroost_core::db::{Database, DbError, accounts};
+use mailroost_core::db::{Database, DbError, accounts, actions};
 use mailroost_core::secret_store::{
     InMemorySecretStore, Secret, SecretError, SecretKey, SecretStore,
 };
@@ -434,7 +434,7 @@ fn a_database_of_stage_1_opens_with_its_data_and_agent_access_off() {
         (accounts[0].row_id.0, accounts[0].login.as_str()),
         (7, "user")
     );
-    assert!(!accounts[0].agent_access);
+    assert_eq!(accounts[0].agent_level, accounts::AgentLevel::None);
     let kept = messages::read(connection, messages::MessageId(3))
         .expect("read")
         .expect("the message");
@@ -450,4 +450,64 @@ fn a_database_of_stage_1_opens_with_its_data_and_agent_access_off() {
         )
         .expect("still indexed");
     assert_eq!(found, 3);
+}
+
+#[test]
+fn a_database_of_stage_2_keeps_its_data_and_an_open_account_may_draft_but_not_organize() {
+    let secrets = InMemorySecretStore::new();
+    let keyed = TempDir::new().expect("temporary directory");
+    drop(Database::open(keyed.path(), &secrets).expect("make a key"));
+    let directory = TempDir::new().expect("temporary directory");
+    let old = connect_with(&directory.path().join(DB), &secrets.get(&KEY).expect("key"));
+    for schema in [
+        include_str!("../src/db/migrations/0001_initial_schema.sql"),
+        include_str!("../src/db/migrations/0002_agent_access.sql"),
+        include_str!("../src/db/migrations/0003_message_references.sql"),
+    ] {
+        old.execute_batch(schema).expect("the schema of stage 2");
+    }
+    old.execute_batch(
+        "INSERT INTO account (id, uuid, kind, host, port, login, agent_access)
+             VALUES (1, '0f9d3f4e-8a41-4c53-9d6e-0d5a3b1c2e4f', 'imap', 'imap.example.test',
+                     993, 'open', 1),
+                    (2, '1f9d3f4e-8a41-4c53-9d6e-0d5a3b1c2e4f', 'imap', 'imap.example.test',
+                     993, 'closed', 0);
+         INSERT INTO message (id, account_id, size, body_state) VALUES (3, 1, 10, 'complete');
+         INSERT INTO message_text (message_id, subject, body) VALUES (3, 'kept', 'stored before');
+         PRAGMA user_version = 3;",
+    )
+    .expect("the data of stage 2");
+    drop(old);
+
+    let mut database = Database::open(directory.path(), &secrets).expect("open");
+
+    let listed: Vec<_> = accounts::list(database.connection())
+        .expect("accounts")
+        .into_iter()
+        .map(|account| (account.login, account.agent_level, account.agent_organize))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("open".to_owned(), accounts::AgentLevel::Draft, false),
+            ("closed".to_owned(), accounts::AgentLevel::None, false),
+        ]
+    );
+    let kept = messages::read(database.connection(), messages::MessageId(3))
+        .expect("read")
+        .expect("the message");
+    assert_eq!(
+        (kept.text.subject.as_str(), kept.text.body.as_str()),
+        ("kept", "stored before")
+    );
+    let entry = actions::NewEntry {
+        happened_at: 1,
+        action: actions::Action::Read,
+        account: None,
+        message: None,
+        outcome: Some(actions::Outcome::Done),
+    };
+    actions::add(database.connection_mut(), &entry).expect("the log takes entries");
+    let logged = actions::list(database.connection(), 0, 10).expect("the log");
+    assert_eq!(logged.len(), 1);
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use mailroost_core::secret_store::{InMemorySecretStore, SecretStore};
 use mailroost_daemon::client::Client;
-use mailroost_daemon::protocol::{Password, Request, Response, Role, socket_path};
+use mailroost_daemon::protocol::{AccessLevel, Password, Request, Response, Role, socket_path};
 use mailroost_daemon::server::{self, Config, Limits, ServeError, Timings};
 use mailroost_mcp::ServeError as McpError;
 use mailroost_testkit::{FakeServer, Folder, Message, Store};
@@ -58,7 +58,12 @@ fn runtime() -> Runtime {
 }
 
 pub fn inbox(messages: impl IntoIterator<Item = Message>) -> Store {
-    let mut store = Store::new(USER, PASSWORD);
+    inbox_of(USER, messages)
+}
+
+/// [`inbox`] for another login.
+pub fn inbox_of(login: &str, messages: impl IntoIterator<Item = Message>) -> Store {
+    let mut store = Store::new(login, PASSWORD);
     store.add_folder(Folder::new("INBOX"));
     for message in messages {
         store.add("INBOX", message);
@@ -106,12 +111,25 @@ impl Daemon {
 
     /// Started, with the accounts of these servers added and synchronized, none open to agents.
     pub fn with(servers: &[&FakeServer]) -> (Self, Vec<i64>) {
-        let mut daemon = Self::new(servers);
+        let logins: Vec<_> = servers.iter().map(|server| (*server, USER)).collect();
+        Self::with_logins(&logins)
+    }
+
+    /// [`Self::with`] accounts of these logins.
+    pub fn with_logins(accounts: &[(&FakeServer, &str)]) -> (Self, Vec<i64>) {
+        let servers: Vec<_> = accounts.iter().map(|(server, _)| *server).collect();
+        let mut daemon = Self::new(&servers);
         daemon.start();
-        let accounts = servers.iter().map(|server| daemon.add(server)).collect();
-        if !servers.is_empty() {
-            daemon.sync();
-        }
+        // why: accounts are synchronized side by side, so one `sync` for all of them would not say
+        // whose mail gets the lower numbers
+        let accounts = accounts
+            .iter()
+            .map(|(server, login)| {
+                let account = daemon.add(server, login);
+                daemon.sync();
+                account
+            })
+            .collect();
         (daemon, accounts)
     }
 
@@ -184,11 +202,11 @@ impl Daemon {
         })
     }
 
-    fn add(&self, server: &FakeServer) -> i64 {
+    fn add(&self, server: &FakeServer, login: &str) -> i64 {
         let request = Request::AccountAdd {
             host: "localhost".to_owned(),
             port: NonZeroU16::new(server.port()).expect("a port"),
-            login: USER.to_owned(),
+            login: login.to_owned(),
             password: Password::new(PASSWORD.to_owned()),
         };
         match self.ask(&request).pop() {
@@ -199,6 +217,7 @@ impl Daemon {
 
     fn sync(&self) {
         let responses = self.ask(&Request::Sync {
+            account: None,
             limit: None,
             allow_mass_delete: false,
         });
@@ -211,7 +230,16 @@ impl Daemon {
     }
 
     pub fn agent_access(&self, account: i64, allowed: bool) {
-        let request = Request::AgentAccess { account, allowed };
+        let level = if allowed {
+            AccessLevel::Draft
+        } else {
+            AccessLevel::Off
+        };
+        let request = Request::AgentAccess {
+            account,
+            level: Some(level),
+            organize: None,
+        };
         assert!(matches!(
             self.ask(&request).pop(),
             Some(Response::AgentAccessSet(_))
@@ -221,6 +249,7 @@ impl Daemon {
     /// The number of the only message the user finds by these words.
     pub fn id_of(&self, words: &str) -> i64 {
         let request = Request::Search {
+            account: None,
             text: words.to_owned(),
             from: None,
             max: None,

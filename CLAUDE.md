@@ -1,6 +1,6 @@
 # Project Context & Goal
 
-Mailroost is a local mail client for macOS for people and AI agents. Stage 1 delivers one command, `mailroost`: add a Gmail or IMAP account, download the mail history into an encrypted local database, then search and read it offline. Stage 2 adds a background daemon, an MCP server for agents and drafts. The only thing Mailroost changes on the mail server is a draft; it never sends mail.
+Mailroost is a local mail client for macOS for people and AI agents. Stage 1 delivers one command, `mailroost`: add a Gmail or IMAP account, download the mail history into an encrypted local database, then search and read it offline. Stage 2 adds a background daemon, an MCP server for agents and drafts. Stage 3 starts with work on several accounts at once, access levels for agents and an agent activity log; its other parts follow one by one. The only thing Mailroost changes on the mail server is a draft; it never sends mail.
 
 Core crates:
 - **`mailroost-core`** - accounts, secrets, encrypted database, IMAP, MIME parsing, synchronization, search.
@@ -9,7 +9,9 @@ Core crates:
 - **`mailroost-mcp`** - MCP server on standard input and output, a client of the daemon in the `agent` role.
 - **`mailroost-testkit`** - fake IMAP server and test certificates; dev-dependency only.
 
-Out of scope in stage 2: sending, windowed app, notifications, marking, archiving or deleting mail, attachments in drafts, attachment download, deleting drafts, separate read and write permissions, agent activity log, parallel account synchronization, OAuth, Outlook, account removal, release publishing and signing.
+Out of scope until its part of stage 3 starts: sending, marking or archiving mail, moving mail to trash, attachments in drafts, attachment download, deleting drafts, OAuth, Outlook, account removal, release publishing.
+
+Out of scope in all of stage 3: windowed app, notifications, signing and notarization, permanent deletion of mail, moving mail to an arbitrary folder, Gmail labels, HTML formatting in composed mail.
 
 # Tech Stack
 
@@ -104,7 +106,8 @@ Do:
 Don't:
 - Connect to the maintainer's real mailbox without explicit permission.
 - Send any IMAP command that changes the server: no `SELECT`, `STORE`, `EXPUNGE`, `APPEND`, `COPY`, `MOVE`, and no `BODY[]` without `PEEK`. Folders are opened with `EXAMINE`. One exception: `imap/drafts.rs` may use `APPEND` with `\Draft`, `SELECT` of the drafts folder and `UID MOVE` of one draft to trash. `STORE` and `EXPUNGE` stay forbidden there too.
-- Rely on the CLI or the MCP server to limit an agent. The daemon enforces the `agent` role, and an account without agent access gets the same answer as one that does not exist.
+- Rely on the CLI or the MCP server to limit an agent. The daemon enforces the `agent` role and the access level of each account. An account without agent access gets the same answer as one that does not exist; a level that is too low is refused openly.
+- Put mail content, subjects, addresses, file names or search words into the agent activity log. It holds only times, codes, numbers and account uuids.
 - Let the background synchronization set `allow_mass_delete`.
 - Open a TCP port; the daemon listens on a Unix socket only.
 - Put CR, LF or NUL from a mail into a header; `mail-builder` writes message ids unchanged.

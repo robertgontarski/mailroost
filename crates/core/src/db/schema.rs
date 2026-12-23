@@ -4,7 +4,7 @@ use rusqlite_migration::{HookResult, M, Migrations};
 use super::{DbError, references};
 
 /// Applied in order; a released entry is never edited, reordered or removed.
-fn migrations() -> [M<'static>; 3] {
+fn migrations() -> [M<'static>; 5] {
     [
         M::up(include_str!("migrations/0001_initial_schema.sql")),
         M::up(include_str!("migrations/0002_agent_access.sql")),
@@ -12,6 +12,8 @@ fn migrations() -> [M<'static>; 3] {
             include_str!("migrations/0003_message_references.sql"),
             backfill_references,
         ),
+        M::up(include_str!("migrations/0004_agent_permissions.sql")),
+        M::up(include_str!("migrations/0005_agent_action.sql")),
     ]
 }
 

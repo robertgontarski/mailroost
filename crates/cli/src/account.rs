@@ -3,10 +3,12 @@
 use std::num::NonZeroU16;
 
 use mailroost_core::imap::ServerConfig;
-use mailroost_daemon::protocol::{AccountInfo, AccountKind, Password, Request, Response, SCHEMA};
+use mailroost_daemon::protocol::{
+    AccessLevel, AccountInfo, AccountKind, Password, Request, Response, SCHEMA,
+};
 use serde::Serialize;
 
-use crate::args::{Access, AddArgs, AgentAccessArgs, ListArgs};
+use crate::args::{Access, AddArgs, AgentAccessArgs, ListArgs, Switch};
 use crate::connection::{self, Daemon};
 use crate::failure::Failure;
 use crate::output;
@@ -109,13 +111,14 @@ pub(crate) fn list(context: &mut Context<'_>, arguments: &ListArgs) -> Result<Ex
         for account in &accounts {
             writeln!(
                 context.out,
-                "{}  {} on {}:{} ({})  agent access: {}",
+                "{}  {} on {}:{} ({})  agent access: {}, organize: {}",
                 account.number(),
                 terminal::line(&account.login),
                 terminal::line(&account.host),
                 account.port,
                 kind_name(account.kind),
-                if account.agent_access { "on" } else { "off" },
+                access_name(account.agent_level),
+                switch_name(account.agent_organize),
             )?;
         }
     }
@@ -128,20 +131,44 @@ pub(crate) fn agent_access(
 ) -> Result<Exit, Failure> {
     let request = Request::AgentAccess {
         account: arguments.account,
-        allowed: arguments.access == Access::On,
+        level: arguments.access.map(level),
+        organize: arguments.organize.map(|organize| organize == Switch::On),
     };
     let Response::AgentAccessSet(account) = Daemon::connect(context)?.call(&request)? else {
         return Err(connection::unexpected());
     };
     writeln!(
         context.out,
-        "Agent access is now {} for account {}, {} on {}.",
-        if account.agent_access { "on" } else { "off" },
+        "Agent access is now {}, organize {}, for account {}, {} on {}.",
+        access_name(account.agent_level),
+        switch_name(account.agent_organize),
         account.number(),
         terminal::line(&account.login),
         terminal::line(&account.host),
     )?;
     Ok(Exit::Success)
+}
+
+fn level(access: Access) -> AccessLevel {
+    match access {
+        Access::Off => AccessLevel::Off,
+        Access::Read => AccessLevel::Read,
+        Access::Draft | Access::On => AccessLevel::Draft,
+        Access::Send => AccessLevel::Send,
+    }
+}
+
+fn access_name(level: AccessLevel) -> &'static str {
+    match level {
+        AccessLevel::Off => "off",
+        AccessLevel::Read => "on (read)",
+        AccessLevel::Draft => "on (draft)",
+        AccessLevel::Send => "on (send)",
+    }
+}
+
+fn switch_name(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 fn ask(context: &mut Context<'_>, prompt: &str) -> Result<String, Failure> {

@@ -1,4 +1,4 @@
-//! What a confirmed change does to the database, under the lock of synchronization.
+//! What a confirmed change does to the database, under the lock of synchronization of the account.
 //!
 //! None of it can fail a change that the server has confirmed: what cannot be written now, a later
 //! synchronization writes.
@@ -13,7 +13,7 @@ use crate::db::mailboxes::MailboxUid;
 use crate::db::messages::{self, MessageId};
 use crate::db::{Database, DbError};
 use crate::imap::{ImapError, MailSource};
-use crate::sync::{SyncError, lock, quick_sync_account};
+use crate::sync::{SyncError, lock_account, quick_sync_account};
 
 // why: long enough for a quick pass of someone else to end, not for a full run
 const LOCK_TRIES: u32 = 20;
@@ -26,22 +26,18 @@ pub(super) async fn saved<S: MailSource>(
     mut connect: impl AsyncFnMut() -> Result<S, ImapError>,
     message_id: String,
 ) -> Saved {
-    match writer {
-        Writer::Database(database) => {
-            for _ in 0..LOCK_TRIES {
-                let passed = quick_sync_account(database, account, &mut connect).await;
-                if !matches!(passed, Err(SyncError::AlreadyRunning))
-                    || find(database, account, &message_id).is_some()
-                {
-                    break;
-                }
-                tokio::time::sleep(LOCK_PAUSE).await;
-            }
-        }
+    for _ in 0..LOCK_TRIES {
         // why: a pass that fails is made good by a later one
-        Writer::Paused(paused) => {
-            paused.quick_sync(account, &mut connect).await.ok();
+        let passed = match writer {
+            Writer::Database(database) => quick_sync_account(database, account, &mut connect).await,
+            Writer::Paused(paused) => paused.quick_sync(account, &mut connect).await,
+        };
+        if !matches!(passed, Err(SyncError::AlreadyRunning))
+            || find(writer.database(), account, &message_id).is_some()
+        {
+            break;
         }
+        tokio::time::sleep(LOCK_PAUSE).await;
     }
     let number = find(writer.database(), account, &message_id);
     Saved { message_id, number }
@@ -58,20 +54,21 @@ fn find(database: &Database, account: AccountRowId, message_id: &str) -> Option<
 /// `None` removes every position.
 pub(super) async fn forget(
     writer: &mut Writer<'_, '_>,
+    account: AccountRowId,
     message: MessageId,
     position: Option<MailboxUid>,
 ) {
-    let database = match writer {
-        Writer::Database(database) => database,
-        Writer::Paused(paused) => {
-            // why: a full run finds the position gone and removes it
-            remove(paused.database_mut(), message, position).ok();
-            return;
-        }
-    };
     for _ in 0..LOCK_TRIES {
-        match lock::acquire(database.directory()) {
+        let locked = match writer {
+            Writer::Database(database) => lock_account(database, account).map(Some),
+            Writer::Paused(paused) => paused.lock_for(account),
+        };
+        match locked {
             Ok(_lock) => {
+                let database = match writer {
+                    Writer::Database(database) => &mut **database,
+                    Writer::Paused(paused) => paused.database_mut(),
+                };
                 // why: a full run finds the position gone and removes it
                 remove(database, message, position).ok();
                 return;

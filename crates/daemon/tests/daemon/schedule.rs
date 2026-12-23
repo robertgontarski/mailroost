@@ -7,12 +7,16 @@ use std::time::Duration;
 use mailroost_core::secret_store::{
     InMemorySecretStore, Secret, SecretError, SecretKey, SecretStore,
 };
-use mailroost_daemon::protocol::{AccountState, DaemonState, HoldReason, Request, Response, Role};
+use mailroost_daemon::client::ClientError;
+use mailroost_daemon::protocol::{
+    AccountState, DaemonState, DraftStart, FailureKind, HoldReason, Person, Request, Response, Role,
+};
 use mailroost_daemon::server::Timings;
 use mailroost_testkit::{Action, Fault, Folder, Message};
 
 use crate::rig::{
-    Daemon, Proxy, Server, distinct, eventually, hold_a_run, quiet, store_with, sync_request,
+    Daemon, Proxy, Server, USER, distinct, drafts_store, eventually, hold_a_run, quiet, store_with,
+    sync_request,
 };
 
 fn periodic_full_runs() -> Timings {
@@ -307,7 +311,7 @@ fn a_sync_by_hand_during_a_run_in_the_background_waits_and_ends_as_usual() {
     by_hand.send(&sync_request());
     let first = by_hand.receive();
     assert!(
-        matches!(first, Ok(Response::SyncWaiting)),
+        matches!(first, Ok(Response::SyncWaiting { .. })),
         "it did not wait"
     );
     proxy.open();
@@ -315,7 +319,7 @@ fn a_sync_by_hand_during_a_run_in_the_background_waits_and_ends_as_usual() {
 
     let finished = responses
         .iter()
-        .filter(|response| matches!(response, Response::SyncFinished(_)))
+        .filter(|response| matches!(response, Response::SyncFinished { .. }))
         .count();
     let failed = responses
         .iter()
@@ -355,6 +359,235 @@ fn new_mail_arrives_while_a_full_run_of_another_account_is_under_way() {
     proxy.open();
     by_hand.until_done();
     assert_eq!(daemon.search(Role::User, Some(1000)).results.len(), 302);
+}
+
+#[test]
+fn new_mail_arrives_while_the_full_run_of_another_account_waits_for_its_server() {
+    let watched = Server::start(store_with(&["first"]));
+    let held = Server::start(store_with(&["held"]));
+    let proxy = Proxy::start(&held);
+    let daemon = Daemon::started(&[&watched, &held], quiet());
+    daemon.add(&watched);
+    daemon.sync();
+    eventually("the daemon waits in IDLE", || watched.idling() == 1);
+    let account = daemon.add_on(proxy.port).number();
+    let mut by_hand = daemon.connect(Role::User);
+    proxy.hold_login(|| {
+        by_hand.send(&Request::Sync {
+            account: Some(account),
+            limit: None,
+            allow_mass_delete: false,
+        });
+    });
+
+    arrive(&watched, "during-the-run");
+
+    eventually("the new mail is stored", || daemon.holds("during-the-run"));
+    assert!(daemon.synchronizing(account), "the full run had ended");
+    proxy.open();
+    by_hand.until_done();
+    assert!(daemon.holds("held"));
+}
+
+#[test]
+fn a_refused_password_and_an_unreachable_server_stop_no_other_account() {
+    let mut gone = Server::start(store_with(&["gone"]));
+    let refusing = Server::start(store_with(&["refusing"]));
+    let working = Server::start(store_with(&["working"]));
+    let timings = Timings {
+        quick_interval: Duration::from_millis(100),
+        ..periodic_full_runs()
+    };
+    let daemon = Daemon::started(&[&gone, &refusing, &working], timings);
+    let unreachable = daemon.add(&gone).number();
+    let refused = daemon.add(&refusing).number();
+    let healthy = daemon.add(&working).number();
+    refuse_logins(&refusing);
+    gone.0.stop();
+
+    let mut by_hand = daemon.connect(Role::User);
+    by_hand.send(&sync_request());
+    let responses = by_hand.until_done();
+
+    let mut finished = Vec::new();
+    let mut failed = Vec::new();
+    for response in responses {
+        match response {
+            Response::SyncFinished { account, .. } => finished.push(account),
+            Response::AccountFailed { account, failure } => {
+                failed.push((account.number(), failure.kind));
+            }
+            _ => {}
+        }
+    }
+    failed.sort_by_key(|(number, _)| *number);
+    assert_eq!(finished, [healthy]);
+    assert_eq!(
+        failed,
+        [
+            (unreachable, FailureKind::Server),
+            (refused, FailureKind::Authentication)
+        ]
+    );
+    arrive(&working, "later");
+    eventually("the working account goes on", || daemon.holds("later"));
+}
+
+#[test]
+fn a_crash_of_the_synchronization_of_one_account_leaves_the_others_working() {
+    let crashing = Server::start(store_with(&["first"]));
+    let working = Server::start(store_with(&["other"]));
+    // why: the end of a quick pass cannot be computed from this limit, so each one panics on the
+    // thread of its account. No other part of a run by hand uses it, and only an account that
+    // was synchronized has quick passes
+    let timings = Timings {
+        quick_limit: Duration::MAX,
+        ..quiet()
+    };
+    let daemon = Daemon::started(&[&crashing, &working], timings);
+    let crashed = daemon.add(&crashing).number();
+    daemon.sync();
+    let healthy = daemon.add(&working).number();
+    eventually("the synchronization of the first account crashes", || {
+        matches!(
+            daemon.account_status(crashed).state,
+            AccountState::Retrying(failure) if failure.message == "the synchronization crashed"
+        )
+    });
+    arrive(&working, "after-the-crash");
+
+    let mut by_hand = daemon.connect(Role::User);
+    by_hand.send(&Request::Sync {
+        account: Some(healthy),
+        limit: None,
+        allow_mass_delete: false,
+    });
+    let responses = by_hand.until_done();
+
+    assert!(
+        responses
+            .iter()
+            .any(|response| matches!(response, Response::SyncFinished { .. }))
+    );
+    assert!(daemon.holds("after-the-crash"));
+}
+
+/// Each quick pass and each saved draft panics, and the wait after that is far longer than a test
+/// waits for an answer.
+fn a_long_wait_after_a_crash() -> Timings {
+    Timings {
+        quick_limit: Duration::MAX,
+        retry_first: Duration::from_secs(600),
+        retry_longest: Duration::from_secs(600),
+        ..quiet()
+    }
+}
+
+fn a_new_draft() -> Request {
+    Request::CreateDraft {
+        start: DraftStart::New {
+            account: USER.to_owned(),
+            subject: "plan".to_owned(),
+        },
+        to: Some(vec![Person {
+            name: None,
+            address: "anna@example.com".to_owned(),
+        }]),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        text: "words".to_owned(),
+    }
+}
+
+/// The only account of the daemon, resting after the panic of its first quick pass.
+fn crashed_account(server: &Server) -> (Daemon, i64) {
+    let daemon = Daemon::started(&[server], a_long_wait_after_a_crash());
+    let account = daemon.add(server).number();
+    daemon.sync();
+    eventually("the synchronization of the account crashes", || {
+        matches!(
+            daemon.account_status(account).state,
+            AccountState::Retrying(failure) if failure.message == "the synchronization crashed"
+        )
+    });
+    (daemon, account)
+}
+
+fn assert_unknown_end(answer: Result<Response, ClientError>) {
+    let Err(ClientError::Failed(failure)) = answer else {
+        panic!("the draft did not crash");
+    };
+    assert!(
+        failure.message.contains("is not known"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn a_sync_by_hand_asked_for_during_the_wait_after_a_crash_ends_the_wait() {
+    let server = Server::start(store_with(&["first"]));
+    let (daemon, account) = crashed_account(&server);
+    arrive(&server, "after-the-crash");
+
+    let mut by_hand = daemon.connect(Role::User);
+    by_hand.send(&Request::Sync {
+        account: Some(account),
+        limit: None,
+        allow_mass_delete: false,
+    });
+    let responses = by_hand.until_done();
+
+    assert!(
+        responses
+            .iter()
+            .any(|response| matches!(response, Response::SyncFinished { .. }))
+    );
+    assert!(daemon.holds("after-the-crash"));
+}
+
+#[test]
+fn a_draft_asked_for_during_the_wait_after_a_crash_ends_the_wait() {
+    let server = Server::start_for_drafts(drafts_store(&["first"]));
+    let (daemon, _) = crashed_account(&server);
+
+    let answer = daemon.call(Role::User, &a_new_draft());
+
+    assert_unknown_end(answer);
+    assert_eq!(server.count("APPEND"), 1);
+}
+
+#[test]
+fn a_sync_by_hand_that_waits_when_a_crash_happens_is_not_held_back_by_the_wait() {
+    let server = Server::start_for_drafts(drafts_store(&["first"]));
+    let proxy = Proxy::start(&server);
+    // why: never synchronized, so no quick pass panics and the draft is what crashes the thread
+    let daemon = Daemon::started(&[&server], a_long_wait_after_a_crash());
+    let account = daemon.add_on(proxy.port).number();
+    let mut drafting = daemon.connect(Role::User);
+    proxy.hold_login(|| drafting.send(&a_new_draft()));
+    let mut by_hand = daemon.connect(Role::User);
+    by_hand.send(&Request::Sync {
+        account: Some(account),
+        limit: None,
+        allow_mass_delete: false,
+    });
+    let first = by_hand.receive();
+    assert!(
+        matches!(first, Ok(Response::SyncWaiting { .. })),
+        "it did not wait"
+    );
+
+    proxy.open();
+    assert_unknown_end(drafting.receive());
+    let responses = by_hand.until_done();
+
+    assert!(
+        responses
+            .iter()
+            .any(|response| matches!(response, Response::SyncFinished { .. }))
+    );
+    assert!(daemon.holds("first"));
 }
 
 /// A keychain that answers only once the test lets it, as one that shows a dialog.
@@ -507,7 +740,7 @@ fn a_dialog_about_one_password_holds_up_no_other_account() {
     by_hand.send(&sync_request());
     while !matches!(
         by_hand.receive().expect("an answer"),
-        Response::SyncStarted(_)
+        Response::SyncStarted { .. }
     ) {}
     arrive(&free, "during-the-sync-by-hand");
     eventually("the other account gets new mail all the same", || {
@@ -520,7 +753,7 @@ fn a_dialog_about_one_password_holds_up_no_other_account() {
 
     let finished = responses
         .iter()
-        .filter(|response| matches!(response, Response::SyncFinished(_)))
+        .filter(|response| matches!(response, Response::SyncFinished { .. }))
         .count();
     let failed = responses
         .iter()
@@ -576,7 +809,7 @@ fn folders_on_a_paused_account_logs_in_once_also_beside_the_watching_connection(
     let read = counted.passwords.load(Ordering::SeqCst);
     let mut folders = daemon.connect(Role::User);
 
-    proxy.hold_login(|| folders.send(&Request::Folders));
+    proxy.hold_login(|| folders.send(&Request::Folders { account: None }));
     // why: the request reads the password, and so does the watching connection it brings back,
     // which then wants to log in while the first login has no answer
     eventually("the watching connection is about to log in", || {

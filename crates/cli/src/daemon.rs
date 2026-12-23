@@ -310,8 +310,9 @@ fn print_status(out: &mut dyn Write, status: &DaemonStatus) -> io::Result<()> {
         if account.held.iter().any(|held| held.reason.can_be_allowed()) {
             writeln!(
                 out,
-                "  to delete the local copies for good: `mailroost sync --allow-mass-delete`, \
-                 which applies to every folder of every account"
+                "  to delete the local copies for good: `mailroost sync --account {} \
+                 --allow-mass-delete`, which applies to every folder of this account",
+                info.number()
             )?;
         }
     }
@@ -320,7 +321,7 @@ fn print_status(out: &mut dyn Write, status: &DaemonStatus) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use mailroost_daemon::protocol::{AccountInfo, AccountKind, AccountStatus};
+    use mailroost_daemon::protocol::{AccessLevel, AccountInfo, AccountKind, AccountStatus, Held};
 
     use super::*;
 
@@ -391,6 +392,8 @@ mod tests {
                     port: std::num::NonZeroU16::MIN,
                     login: "user".to_owned(),
                     agent_access: false,
+                    agent_level: AccessLevel::Off,
+                    agent_organize: false,
                 },
                 state: AccountState::Watching,
                 held: Vec::new(),
@@ -404,6 +407,44 @@ mod tests {
         assert!(out.contains("waiting for the keychain"), "{out}");
         assert!(
             out.contains("Account 1, user on imap.example.test"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn status_names_the_account_in_the_command_that_allows_a_held_removal() {
+        let status = DaemonStatus {
+            version: "0.1.0".to_owned(),
+            state: DaemonState::Ready,
+            accounts: vec![AccountStatus {
+                account: AccountInfo {
+                    id: Some(7),
+                    kind: AccountKind::Imap,
+                    host: "imap.example.test".to_owned(),
+                    port: std::num::NonZeroU16::MIN,
+                    login: "user".to_owned(),
+                    agent_access: false,
+                    agent_level: AccessLevel::Off,
+                    agent_organize: false,
+                },
+                state: AccountState::Watching,
+                held: vec![Held {
+                    folder: "INBOX".to_owned(),
+                    messages: 10,
+                    reason: HoldReason::TooMany,
+                }],
+            }],
+        };
+        let mut out = Vec::new();
+
+        print_status(&mut out, &status).expect("written");
+
+        let out = String::from_utf8(out).expect("UTF-8");
+        assert!(
+            out.contains(
+                "`mailroost sync --account 7 --allow-mass-delete`, which applies to every folder \
+                 of this account"
+            ),
             "{out}"
         );
     }

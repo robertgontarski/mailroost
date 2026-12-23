@@ -48,7 +48,7 @@ impl From<io::Error> for Failure {
 impl From<protocol::Failure> for Failure {
     fn from(failure: protocol::Failure) -> Self {
         let exit = match failure.kind {
-            FailureKind::Other => Exit::Failure,
+            FailureKind::Other | FailureKind::Refused => Exit::Failure,
             FailureKind::Usage => Exit::Usage,
             FailureKind::NotFound => Exit::NotFound,
             FailureKind::Authentication => Exit::Authentication,

@@ -6,6 +6,7 @@ mod bounded;
 pub mod client;
 mod draft;
 mod due;
+mod journal;
 mod keys;
 mod log;
 pub mod protocol;

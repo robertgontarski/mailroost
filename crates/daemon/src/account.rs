@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use mailroost_core::db::accounts::{
-    self, Account, AccountKind, AccountRowId, NewAccount, SyncLimit,
+    self, Account, AccountKind, AccountRowId, AgentLevel, NewAccount, SyncLimit,
 };
 use mailroost_core::db::{Database, DbError};
 use mailroost_core::imap::{ImapError, ImapErrorKind, MailSource as _, ServerConfig};
@@ -12,7 +12,7 @@ use mailroost_core::secret_store::{AccountId, Secret, SecretKey, SecretStore as 
 
 use crate::protocol::{AccountInfo, Failure, FailureKind, Password};
 use crate::schedule::Schedule;
-use crate::state::{State, connect};
+use crate::state::{State, connect, no_account};
 
 const GMAIL_HOSTS: [&str; 2] = ["imap.gmail.com", "imap.googlemail.com"];
 const APP_PASSWORD_LETTERS: usize = 16;
@@ -86,28 +86,29 @@ pub(crate) async fn add(
 pub(crate) async fn set_agent_access(
     state: &Arc<State>,
     account: i64,
-    allowed: bool,
+    level: Option<AgentLevel>,
+    organize: Option<bool>,
 ) -> Result<AccountInfo, Failure> {
+    if level.is_none() && organize.is_none() {
+        return Err(Failure::new(
+            FailureKind::Usage,
+            "there is nothing to change",
+        ));
+    }
     state
         .query(move |database| {
-            let missing = || {
-                Failure::new(
-                    FailureKind::NotFound,
-                    format!("there is no account {account}"),
-                )
-            };
             let id = AccountRowId(account);
-            accounts::set_agent_access(database.connection(), id, allowed).map_err(|error| {
-                match error {
-                    DbError::RowMissing => missing(),
+            accounts::set_agent_permissions(database.connection(), id, level, organize).map_err(
+                |error| match error {
+                    DbError::RowMissing => no_account(account),
                     error => error.into(),
-                }
-            })?;
+                },
+            )?;
             accounts::list(database.connection())?
                 .into_iter()
                 .find(|found| found.row_id == id)
                 .map(AccountInfo::from)
-                .ok_or_else(missing)
+                .ok_or_else(|| no_account(account))
         })
         .await
 }
@@ -173,7 +174,8 @@ async fn save(
                 port: account.port,
                 login: account.login,
                 limit: account.limit,
-                agent_access: false,
+                agent_level: AgentLevel::None,
+                agent_organize: false,
             }))
         })
         .await;

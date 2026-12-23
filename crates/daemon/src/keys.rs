@@ -146,7 +146,12 @@ impl SecretStore for Keys {
     }
 
     fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
-        self.tracked(key, || self.store.set(key, secret))
+        self.tracked(key, || self.store.set(key, secret))?;
+        // why: or every account would read the key of a new database from the store again
+        if *key == SecretKey::DatabaseKeyV1 {
+            *self.database_key() = Some(secret.clone());
+        }
+        Ok(())
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {

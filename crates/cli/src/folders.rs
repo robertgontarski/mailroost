@@ -6,14 +6,17 @@ use std::io::Write;
 use mailroost_daemon::protocol::{AccountInfo, Folder, FolderRole, Request, Response, SkipReason};
 
 use crate::account::kind_name;
+use crate::args::FoldersArgs;
 use crate::connection::{self, Daemon};
 use crate::failure::{self, Failure};
 use crate::terminal;
 use crate::{Context, Exit};
 
-pub(crate) fn run(context: &mut Context<'_>) -> Result<Exit, Failure> {
+pub(crate) fn run(context: &mut Context<'_>, arguments: &FoldersArgs) -> Result<Exit, Failure> {
     let mut daemon = Daemon::connect(context)?;
-    daemon.send(&Request::Folders)?;
+    daemon.send(&Request::Folders {
+        account: arguments.account,
+    })?;
     let mut exit = Exit::Success;
     loop {
         match daemon.receive()? {

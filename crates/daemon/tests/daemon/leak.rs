@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use log::{LevelFilter, Log, Metadata, Record};
 use mailroost_daemon::client::ClientError;
-use mailroost_daemon::protocol::{DraftStart, Password, Person, Request, Response, Role};
+use mailroost_daemon::protocol::{
+    AccessLevel, DraftStart, Password, Person, Request, Response, Role,
+};
 use mailroost_daemon::server::Timings;
 use mailroost_testkit::{Action, Fault, Folder, Message, Structure};
 
@@ -117,7 +119,7 @@ fn neither_the_password_nor_mail_content_reaches_a_log_or_an_error_of_the_daemon
     for response in session.until_done() {
         note(Ok(response));
     }
-    note(daemon.call(Role::User, &Request::Folders));
+    note(daemon.call(Role::User, &Request::Folders { account: None }));
 
     let log = daemon.log();
     assert!(log.contains("full pass done"), "{log}");
@@ -194,7 +196,8 @@ fn nothing_of_a_draft_reaches_a_log_or_an_error_of_the_daemon() {
     };
     let allow = Request::AgentAccess {
         account: 1,
-        allowed: true,
+        level: Some(AccessLevel::Draft),
+        organize: None,
     };
     assert!(daemon.call(Role::User, &allow).is_ok());
 
