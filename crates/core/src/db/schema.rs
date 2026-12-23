@@ -4,7 +4,10 @@ use rusqlite_migration::{M, Migrations};
 use super::DbError;
 
 /// Applied in order; a released entry is never edited, reordered or removed.
-const MIGRATIONS: &[M<'static>] = &[M::up(include_str!("migrations/0001_initial_schema.sql"))];
+const MIGRATIONS: &[M<'static>] = &[
+    M::up(include_str!("migrations/0001_initial_schema.sql")),
+    M::up(include_str!("migrations/0002_agent_access.sql")),
+];
 
 pub(super) fn supported_version(connection: &Connection) -> Result<usize, DbError> {
     let found: i32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;

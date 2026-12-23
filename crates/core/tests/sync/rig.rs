@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::num::{NonZeroU16, NonZeroU32};
-use std::ops::{Deref, DerefMut};
+use std::ops::{ControlFlow, Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,10 @@ use mailroost_core::db::messages::{self, BodyState};
 use mailroost_core::db::queue::{self, QueueState};
 use mailroost_core::imap::{ImapError, ImapSource, MailSource, ServerConfig, Timeouts};
 use mailroost_core::secret_store::{AccountId, InMemorySecretStore, Secret};
-use mailroost_core::sync::{Progress, SyncError, SyncOptions, SyncSummary, sync_account};
+use mailroost_core::sync::{
+    Paused, Progress, QuickSummary, SyncError, SyncOptions, SyncSummary, quick_sync_account,
+    sync_account, sync_account_pausing,
+};
 use mailroost_testkit::{
     Action, CertificateKind, FakeServer, Fault, Folder, Message, Received, Store,
 };
@@ -125,6 +128,21 @@ pub fn without_rows(entries: Vec<Entry>) -> Vec<Entry> {
         .collect()
 }
 
+/// A new logged-in session for each call, as the synchronization asks for one.
+pub fn connector(server: &Server) -> impl AsyncFnMut() -> Result<ImapSource, ImapError> + use<> {
+    let mut config = ServerConfig::new(
+        server.host(),
+        NonZeroU16::new(server.port()).expect("a port"),
+    );
+    config.extra_roots = vec![server.ca_der()];
+    let password = Secret::new(PASSWORD);
+    async move || {
+        let mut source = ImapSource::new(config.clone());
+        source.login(USER, &password).await?;
+        Ok(source)
+    }
+}
+
 pub struct Client {
     directory: Arc<TempDir>,
     secrets: Arc<InMemorySecretStore>,
@@ -167,6 +185,40 @@ impl Client {
             database,
             account: self.account,
         }
+    }
+
+    pub fn quick(&mut self, server: &Server) -> QuickSummary {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(quick_sync_account(
+                &mut self.database,
+                self.account,
+                connector(server),
+            ))
+            .expect("a quick pass")
+    }
+
+    /// A full run that calls `between` each time it pauses.
+    pub fn sync_pausing(
+        &mut self,
+        server: &Server,
+        between: impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
+    ) -> SyncSummary {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(sync_account_pausing(
+                &mut self.database,
+                self.account,
+                connector(server),
+                &SyncOptions::default(),
+                |_| {},
+                between,
+            ))
+            .expect("sync")
     }
 
     pub fn try_sync_as(

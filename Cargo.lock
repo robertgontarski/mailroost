@@ -1767,6 +1767,7 @@ dependencies = [
  "clap",
  "log",
  "mailroost-core",
+ "mailroost-daemon",
  "mailroost-testkit",
  "rpassword",
  "serde",
@@ -1795,6 +1796,19 @@ dependencies = [
  "testcontainers",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "mailroost-daemon"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "mailroost-core",
+ "mailroost-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

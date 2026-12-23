@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -19,6 +19,8 @@ use crate::fault::{Action, Fault, Plan};
 use crate::fetch::{self, Item, Reply};
 use crate::mime::string;
 use crate::store::{Folder, Store};
+use crate::view::View;
+use crate::write;
 
 const MAX_COMMAND: usize = 16 * 1024 * 1024;
 
@@ -27,7 +29,8 @@ const MAX_COMMAND: usize = 16 * 1024 * 1024;
 pub struct Received {
     /// Counted from zero in the order the connections were accepted.
     pub connection: usize,
-    /// The password of `LOGIN` and the content of `APPEND` are never kept.
+    /// The password of `LOGIN` and the content of `APPEND` are never kept. The `DONE` that ends
+    /// `IDLE` is a line of its own.
     pub line: String,
 }
 
@@ -35,6 +38,9 @@ struct Shared {
     store: Store,
     faults: Plan,
     commands: Vec<Received>,
+    /// Wakes the sessions in `IDLE`.
+    changes: watch::Sender<()>,
+    idling: usize,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -71,6 +77,8 @@ impl FakeServer {
             store,
             faults: Plan::default(),
             commands: Vec::new(),
+            changes: watch::Sender::new(()),
+            idling: 0,
         }));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -118,9 +126,18 @@ impl FakeServer {
         self.identity.ca_der.clone()
     }
 
-    /// Reads or changes the mailbox; the change holds for the next command.
+    /// Reads or changes the mailbox; the change holds for the next command, and a session in
+    /// `IDLE` is told about it at once.
     pub fn update<T>(&self, change: impl FnOnce(&mut Store) -> T) -> T {
-        change(&mut lock(&self.shared).store)
+        let mut shared = lock(&self.shared);
+        let result = change(&mut shared.store);
+        shared.changes.send_replace(());
+        result
+    }
+
+    /// Connections that are waiting in `IDLE` now.
+    pub fn idling(&self) -> usize {
+        lock(&self.shared).idling
     }
 
     pub fn inject(&self, fault: Fault) {
@@ -175,31 +192,44 @@ fn acceptor(identity: &Identity) -> TlsAcceptor {
 
 type Stream = BufReader<TlsStream<TcpStream>>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Session {
     authenticated: bool,
-    /// The open folder and whether it was opened with `SELECT`.
-    folder: Option<(String, bool)>,
+    folder: Option<Opened>,
+}
+
+#[derive(Clone)]
+struct Opened {
+    name: String,
+    /// Opened with `SELECT`.
+    writable: bool,
+    view: View,
+}
+
+impl Session {
+    fn writable(&self) -> bool {
+        self.folder.as_ref().is_some_and(|opened| opened.writable)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Ok,
     No,
     Bad,
 }
 
-struct Answer {
+pub(crate) struct Answer {
     replies: Vec<Reply>,
     status: Status,
-    code: Option<String>,
+    pub(crate) code: Option<String>,
     /// UIDs the command reaches, for faults aimed at some of them.
     uids: BTreeSet<u32>,
     close: bool,
 }
 
 impl Answer {
-    fn new(status: Status) -> Self {
+    pub(crate) fn new(status: Status) -> Self {
         Self {
             replies: Vec::new(),
             status,
@@ -209,14 +239,14 @@ impl Answer {
         }
     }
 
-    fn ok(replies: Vec<Reply>) -> Self {
+    pub(crate) fn ok(replies: Vec<Reply>) -> Self {
         Self {
             replies,
             ..Self::new(Status::Ok)
         }
     }
 
-    fn refused(code: &str) -> Self {
+    pub(crate) fn refused(code: &str) -> Self {
         Self {
             code: Some(code.to_owned()),
             ..Self::new(Status::No)
@@ -237,9 +267,32 @@ impl Answer {
     }
 }
 
-/// The bytes of one command, asking for each literal it announces.
-async fn read_command(stream: &mut Stream) -> io::Result<Option<Vec<u8>>> {
+enum Incoming {
+    Command {
+        bytes: Vec<u8>,
+        /// Where the last literal ends.
+        literal_end: Option<usize>,
+        /// Bytes of a literal arrived before they were asked for.
+        early: bool,
+        /// Set when the fault for this command was already looked up.
+        fault: Option<Option<Fault>>,
+    },
+    /// Refused before its content was asked for.
+    Answered,
+    Closed,
+}
+
+/// One command, asking for each literal it announces.
+async fn read_command(
+    stream: &mut Stream,
+    shared: &Mutex<Shared>,
+    connection: usize,
+    authenticated: bool,
+) -> io::Result<Incoming> {
     let mut command = Vec::new();
+    let mut literal_end = None;
+    let mut early = false;
+    let mut taken = None;
     loop {
         let start = command.len();
         let room = (MAX_COMMAND - start) as u64;
@@ -248,18 +301,71 @@ async fn read_command(stream: &mut Stream) -> io::Result<Option<Vec<u8>>> {
             .read_until(b'\n', &mut command)
             .await?;
         if !command.ends_with(b"\n") {
-            return Ok(None);
+            return Ok(Incoming::Closed);
         }
         let Some(length) = command::literal_length(&command[start..]) else {
-            return Ok(Some(command));
+            return Ok(Incoming::Command {
+                bytes: command,
+                literal_end,
+                early,
+                fault: taken,
+            });
         };
         if length > MAX_COMMAND - command.len() {
-            return Ok(None);
+            return Ok(Incoming::Closed);
         }
+        let tokens = command::tokens(&command);
+        let content = tokens.len() >= 4 && tokens[1].text().eq_ignore_ascii_case("APPEND");
+        if content && taken.is_none() {
+            let tag = tokens[0].text();
+            let line = recorded(&command[tag.len() + 1..], &tokens[1..]);
+            let (fault, refusal) = {
+                let mut shared = lock(shared);
+                let fault = shared.faults.take(&line, &BTreeSet::new(), false);
+                let refusal = if authenticated {
+                    write::destination(&shared.store, &tokens[2].text()).err()
+                } else {
+                    Some(Answer::new(Status::Bad))
+                };
+                let stops = fault
+                    .as_ref()
+                    .is_some_and(|fault| !fault.takes_effect() || refusal.is_some());
+                if stops || refusal.is_some() {
+                    shared.commands.push(Received { connection, line });
+                }
+                (fault, refusal)
+            };
+            match fault {
+                Some(fault) if fault.action == Action::DropInContent => {
+                    send(stream, b"+ go on\r\n").await?;
+                    let mut half = vec![0; length / 2];
+                    stream.read_exact(&mut half).await?;
+                    return Ok(Incoming::Closed);
+                }
+                Some(fault) if !fault.takes_effect() => {
+                    let kept = fail(stream, &tag, Answer::ok(Vec::new()), fault, false).await?;
+                    return Ok(if kept {
+                        Incoming::Answered
+                    } else {
+                        Incoming::Closed
+                    });
+                }
+                fault => {
+                    if let Some(refusal) = refusal {
+                        send(stream, &refusal.tagged(&tag)).await?;
+                        return Ok(Incoming::Answered);
+                    }
+                    taken = Some(fault);
+                }
+            }
+        }
+        // why: a client has to wait for `+`, or a refusal leaves it sending content as commands
+        early |= !stream.buffer().is_empty();
         send(stream, b"+ go on\r\n").await?;
         let start = command.len();
         command.resize(start + length, 0);
         stream.read_exact(&mut command[start..]).await?;
+        literal_end = Some(command.len());
     }
 }
 
@@ -290,8 +396,20 @@ async fn session(stream: &mut Stream, shared: &Mutex<Shared>, connection: usize)
     );
     send(stream, greeting.as_bytes()).await?;
     let mut session = Session::default();
-    while let Some(input) = read_command(stream).await? {
-        let end = input.trim_ascii_end().len();
+    loop {
+        let (input, literal_end, early, taken) =
+            match read_command(stream, shared, connection, session.authenticated).await? {
+                Incoming::Command {
+                    bytes,
+                    literal_end,
+                    early,
+                    fault,
+                } => (bytes, literal_end, early, fault),
+                Incoming::Answered => continue,
+                Incoming::Closed => return Ok(()),
+            };
+        // why: the content of a literal may end in the white space that is trimmed here
+        let end = input.trim_ascii_end().len().max(literal_end.unwrap_or(0));
         let space = input[..end].iter().position(|&byte| byte == b' ');
         let Some(space) = space else {
             send(stream, b"* BAD no command\r\n").await?;
@@ -301,34 +419,63 @@ async fn session(stream: &mut Stream, shared: &Mutex<Shared>, connection: usize)
         let rest = &input[space + 1..end];
         let tokens = command::tokens(rest);
         let line = recorded(rest, &tokens);
-        let (answer, fault) = {
+        if early {
+            lock(shared).commands.push(Received { connection, line });
+            send(stream, &Answer::new(Status::Bad).tagged(&tag)).await?;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("IDLE") && session.authenticated && lock(shared).store.idle {
+            if !idle(stream, shared, connection, &tag, &mut session).await? {
+                return Ok(());
+            }
+            continue;
+        }
+        let ends_in_literal = literal_end == Some(end);
+        let (answer, fault, applied) = {
             let mut shared = lock(shared);
             shared.commands.push(Received {
                 connection,
                 line: line.clone(),
             });
             // why: a refused command must change nothing, so the answer is built from a copy
-            let mut store = shared.store.clone();
-            let mut next = Session {
-                authenticated: session.authenticated,
-                folder: session.folder.clone(),
+            let attempt = |spared: &BTreeSet<u32>| {
+                let mut store = shared.store.clone();
+                let mut next = session.clone();
+                let answer = respond(&mut store, &mut next, &tokens, ends_in_literal, spared);
+                (answer, store, next)
             };
-            let answer = respond(&mut store, &mut next, &tokens);
-            let has_literal = answer.replies.iter().any(|reply| reply.literal.is_some());
-            let fault = shared.faults.take(&line, &answer.uids, has_literal);
-            let refused = matches!(
-                fault.as_ref().map(|fault| &fault.action),
-                Some(Action::No(_) | Action::Bad | Action::Bye(_) | Action::Drop | Action::Silence)
-            );
-            if !refused {
+            let (mut answer, mut store, mut next) = attempt(&BTreeSet::new());
+            let fault = match taken {
+                Some(fault) => fault,
+                None => {
+                    let has_literal = answer.replies.iter().any(|reply| reply.literal.is_some());
+                    shared.faults.take(&line, &answer.uids, has_literal)
+                }
+            };
+            let split = fault.as_ref().filter(|fault| fault.splits_move(&line));
+            if let Some(fault) = split {
+                let mut store_of_others = shared.store.clone();
+                let mut next_of_others = session.clone();
+                answer = respond(
+                    &mut store_of_others,
+                    &mut next_of_others,
+                    &tokens,
+                    ends_in_literal,
+                    &fault.uids,
+                );
+                (store, next) = (store_of_others, next_of_others);
+            }
+            let applied = split.is_some() || fault.as_ref().is_none_or(Fault::takes_effect);
+            if applied {
                 shared.store = store;
                 session = next;
+                shared.changes.send_replace(());
             }
-            (answer, fault)
+            (answer, fault, applied)
         };
         match fault {
             Some(fault) => {
-                if !fail(stream, &tag, answer, fault).await? {
+                if !fail(stream, &tag, answer, fault, applied).await? {
                     return Ok(());
                 }
             }
@@ -345,7 +492,130 @@ async fn session(stream: &mut Stream, shared: &Mutex<Shared>, connection: usize)
             }
         }
     }
-    Ok(())
+}
+
+/// Counts a session among those in `IDLE` for as long as it lives.
+struct Waiting<'a>(&'a Mutex<Shared>);
+
+impl<'a> Waiting<'a> {
+    fn new(shared: &'a Mutex<Shared>) -> Self {
+        lock(shared).idling += 1;
+        Self(shared)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        lock(self.0).idling -= 1;
+    }
+}
+
+/// What happened to the open folder since the session last heard of it.
+fn news(shared: &Mutex<Shared>, session: &mut Session) -> Vec<Reply> {
+    match &mut session.folder {
+        Some(opened) => lock(shared)
+            .store
+            .find(&opened.name)
+            .map_or_else(Vec::new, |folder| opened.view.catch_up(folder)),
+        None => Vec::new(),
+    }
+}
+
+/// `IDLE` up to its tagged answer; `false` ends the connection.
+async fn idle(
+    stream: &mut Stream,
+    shared: &Mutex<Shared>,
+    connection: usize,
+    tag: &str,
+    session: &mut Session,
+) -> io::Result<bool> {
+    let record = |line: String| {
+        lock(shared).commands.push(Received { connection, line });
+    };
+    record("IDLE".to_owned());
+    let (mut fault, mut changes) = {
+        let mut shared = lock(shared);
+        let fault = shared.faults.take("IDLE", &BTreeSet::new(), false);
+        (fault, shared.changes.subscribe())
+    };
+    if let Some(fault) = fault.take_if(|fault| !fault.takes_effect()) {
+        return fail(stream, tag, Answer::ok(Vec::new()), fault, false).await;
+    }
+    send(stream, b"+ idling\r\n").await?;
+    let at_once = |fault: &mut Fault| {
+        matches!(
+            fault.action,
+            Action::Drop
+                | Action::Bye(_)
+                | Action::Silence
+                | Action::DropAfter(0)
+                | Action::NoAfter(0)
+        )
+    };
+    if let Some(fault) = fault.take_if(at_once) {
+        return fail(stream, tag, Answer::ok(Vec::new()), fault, true).await;
+    }
+    let _waiting = Waiting::new(shared);
+    let mut line = Vec::new();
+    loop {
+        let replies = news(shared, session);
+        if let Some(planned) = &mut fault
+            && let Action::DropAfter(left) | Action::NoAfter(left) = &mut planned.action
+        {
+            if replies.len() >= *left {
+                let planned = planned.clone();
+                return fail(stream, tag, Answer::ok(replies), planned, true).await;
+            }
+            *left -= replies.len();
+        }
+        for reply in &replies {
+            send(stream, &reply.bytes).await?;
+        }
+        let room = (MAX_COMMAND - line.len()) as u64;
+        let mut limited = (&mut *stream).take(room);
+        // why: a read that loses the race keeps what it got in `line`
+        tokio::select! {
+            read = limited.read_until(b'\n', &mut line) => {
+                read?;
+                break;
+            }
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    if !line.ends_with(b"\n") {
+        return Ok(false);
+    }
+    let done = line.trim_ascii_end().eq_ignore_ascii_case(b"DONE");
+    if !done {
+        // why: not recorded as it arrived, it could be a `LOGIN` with its password
+        let tokens = command::tokens(&line);
+        record(recorded(&line, tokens.get(1..).unwrap_or_default()));
+        send(stream, &Answer::new(Status::Bad).tagged(tag)).await?;
+        return Ok(false);
+    }
+    record("DONE".to_owned());
+    let replies = news(shared, session);
+    let answer = Answer::ok(replies);
+    match fault {
+        Some(fault) => fail(stream, tag, answer, fault, true).await,
+        None => {
+            let mut out = joined(&answer.replies);
+            out.extend(answer.tagged(tag));
+            send(stream, &out).await?;
+            Ok(true)
+        }
+    }
+}
+
+fn joined(replies: &[Reply]) -> Vec<u8> {
+    replies
+        .iter()
+        .flat_map(|reply| reply.bytes.iter().copied())
+        .collect()
 }
 
 /// Answers the way the fault says; `false` ends the connection.
@@ -354,17 +624,12 @@ async fn fail(
     tag: &str,
     mut answer: Answer,
     fault: Fault,
+    applied: bool,
 ) -> io::Result<bool> {
     let chosen = |reply: &Reply| {
         reply
             .uid
             .is_some_and(|uid| fault.uids.is_empty() || fault.uids.contains(&uid))
-    };
-    let joined = |replies: &[Reply]| -> Vec<u8> {
-        replies
-            .iter()
-            .flat_map(|reply| reply.bytes.iter().copied())
-            .collect()
     };
     match fault.action {
         Action::DropInLiteral => {
@@ -389,9 +654,11 @@ async fn fail(
             out.extend(answer.tagged(tag));
             send(stream, &out).await?;
         }
-        Action::Drop => {}
+        Action::Drop | Action::DropInContent => {}
         Action::No(code) => {
-            let others: Vec<u8> = if fault.uids.is_empty() {
+            let others: Vec<u8> = if applied {
+                joined(&answer.replies)
+            } else if fault.uids.is_empty() {
                 Vec::new()
             } else {
                 answer
@@ -406,6 +673,13 @@ async fn fail(
         }
         Action::Bad => {
             send(stream, &Answer::new(Status::Bad).tagged(tag)).await?;
+            return Ok(true);
+        }
+        Action::NoAfter(count) => {
+            let count = count.min(answer.replies.len());
+            let mut out = joined(&answer.replies[..count]);
+            out.extend(Answer::new(Status::No).tagged(tag));
+            send(stream, &out).await?;
             return Ok(true);
         }
         Action::Bye(code) => {
@@ -464,10 +738,25 @@ fn capabilities(store: &Store, authenticated: bool) -> String {
     if store.gmail {
         names.push("X-GM-EXT-1");
     }
+    for (offered, name) in [
+        (store.idle, "IDLE"),
+        (store.uidplus, "UIDPLUS"),
+        (store.uid_move, "MOVE"),
+    ] {
+        if offered {
+            names.push(name);
+        }
+    }
     names.join(" ")
 }
 
-fn respond(store: &mut Store, session: &mut Session, tokens: &[Token]) -> Answer {
+fn respond(
+    store: &mut Store,
+    session: &mut Session,
+    tokens: &[Token],
+    ends_in_literal: bool,
+    spared: &BTreeSet<u32>,
+) -> Answer {
     let mut verb = tokens.first().map(Token::text).unwrap_or_default();
     verb.make_ascii_uppercase();
     let mut arguments = tokens.get(1..).unwrap_or_default();
@@ -481,7 +770,12 @@ fn respond(store: &mut Store, session: &mut Session, tokens: &[Token]) -> Answer
             "* CAPABILITY {}",
             capabilities(store, session.authenticated)
         ))]),
-        "NOOP" => Answer::ok(Vec::new()),
+        "NOOP" => Answer::ok(match &mut session.folder {
+            Some(opened) => store
+                .find(&opened.name)
+                .map_or_else(Vec::new, |folder| opened.view.catch_up(folder)),
+            None => Vec::new(),
+        }),
         "LOGOUT" => Answer {
             close: true,
             ..Answer::ok(vec![Reply::line("* BYE logging out")])
@@ -502,10 +796,12 @@ fn respond(store: &mut Store, session: &mut Session, tokens: &[Token]) -> Answer
         "UID SEARCH" => search(store, session, arguments),
         "UID FETCH" => fetch_messages(store, session, arguments),
         "STORE" | "UID STORE" => change_flags(store, session, &verb, arguments),
+        "APPEND" if ends_in_literal => write::append(store, arguments),
+        "UID MOVE" if store.uid_move => move_messages(store, session, arguments, spared),
         // why: recorded so that a test can see them, without any effect on the mailbox
-        "APPEND" | "EXPUNGE" | "UID EXPUNGE" | "COPY" | "UID COPY" | "MOVE" | "UID MOVE" => {
-            Answer::ok(Vec::new())
-        }
+        "COPY" | "UID COPY" => Answer::ok(Vec::new()),
+        "EXPUNGE" | "UID EXPUNGE" => changing(session),
+        "MOVE" if store.uid_move => changing(session),
         _ => Answer::new(Status::Bad),
     }
 }
@@ -539,7 +835,11 @@ fn open(store: &Store, session: &mut Session, arguments: &[Token], writable: boo
     let Some(folder) = store.find(&name).filter(|folder| folder.selectable()) else {
         return Answer::refused("NONEXISTENT");
     };
-    session.folder = Some((name, writable));
+    session.folder = Some(Opened {
+        name,
+        writable,
+        view: View::of(folder),
+    });
     let mut replies = vec![
         Reply::line("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)"),
         Reply::line(format!("* {} EXISTS", folder.messages.len())),
@@ -561,11 +861,11 @@ fn open(store: &Store, session: &mut Session, arguments: &[Token], writable: boo
 }
 
 fn opened<'a>(store: &'a Store, session: &Session) -> Result<&'a Folder, Answer> {
-    let Some((name, _)) = &session.folder else {
+    let Some(opened) = &session.folder else {
         return Err(Answer::new(Status::Bad));
     };
     store
-        .find(name)
+        .find(&opened.name)
         .ok_or_else(|| Answer::refused("NONEXISTENT"))
 }
 
@@ -644,11 +944,7 @@ fn fetch_messages(store: &mut Store, session: &Session, arguments: &[Token]) -> 
     if changed_since.is_some() && !items.contains(&Item::ModSeq) {
         items.push(Item::ModSeq);
     }
-    let writable = session
-        .folder
-        .as_ref()
-        .is_some_and(|(_, writable)| *writable);
-    let sets_seen = writable
+    let sets_seen = session.writable()
         && items
             .iter()
             .any(|item| matches!(item, Item::Section { peek: false, .. }));
@@ -686,17 +982,75 @@ fn fetch_messages(store: &mut Store, session: &Session, arguments: &[Token]) -> 
     }
 }
 
+/// A command that needs the folder to be open with `SELECT` and has no effect here.
+fn changing(session: &Session) -> Answer {
+    match &session.folder {
+        None => Answer::new(Status::Bad),
+        Some(opened) if !opened.writable => Answer::refused("CANNOT"),
+        Some(_) => Answer::ok(Vec::new()),
+    }
+}
+
+/// `UID MOVE`, leaving the `spared` messages where they are.
+fn move_messages(
+    store: &mut Store,
+    session: &mut Session,
+    arguments: &[Token],
+    spared: &BTreeSet<u32>,
+) -> Answer {
+    let writable = session.writable();
+    let Some(opened) = &mut session.folder else {
+        return Answer::new(Status::Bad);
+    };
+    if !writable {
+        return Answer::refused("CANNOT");
+    }
+    let [Token::Atom(set), destination] = arguments else {
+        return Answer::new(Status::Bad);
+    };
+    let destination = destination.text();
+    if let Err(refusal) = write::destination(store, &destination) {
+        return refusal;
+    }
+    let Some(source) = store.find(&opened.name) else {
+        return Answer::refused("NONEXISTENT");
+    };
+    let largest = largest_uid(source);
+    let chosen: BTreeSet<u32> = source
+        .messages
+        .iter()
+        .map(|message| message.uid)
+        .filter(|&uid| command::in_set(set, uid, largest))
+        .collect();
+    let mut replies = opened.view.catch_up(source);
+    let moved: Vec<u32> = chosen.difference(spared).copied().collect();
+    let copied = write::move_messages(store, &opened.name, &destination, &moved);
+    if store.uidplus && !moved.is_empty() {
+        let list = |uids: &[u32]| {
+            let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
+            uids.join(",")
+        };
+        replies.push(Reply::line(format!(
+            "* OK [COPYUID {} {} {}] moved",
+            store.folder(&destination).uid_validity,
+            list(&moved),
+            list(&copied)
+        )));
+    }
+    replies.extend(opened.view.catch_up(store.folder(&opened.name)));
+    Answer {
+        uids: chosen,
+        ..Answer::ok(replies)
+    }
+}
+
 /// `STORE`, which a client that only reads never sends.
 fn change_flags(store: &mut Store, session: &Session, verb: &str, arguments: &[Token]) -> Answer {
     let folder = match opened(store, session) {
         Ok(folder) => folder,
         Err(answer) => return answer,
     };
-    if !session
-        .folder
-        .as_ref()
-        .is_some_and(|(_, writable)| *writable)
-    {
+    if !session.writable() {
         return Answer::refused("CANNOT");
     }
     let [Token::Atom(set), Token::Atom(mode), flags @ ..] = arguments else {

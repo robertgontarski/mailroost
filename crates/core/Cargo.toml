@@ -25,7 +25,7 @@ log = { workspace = true, features = ["max_level_debug", "release_max_level_debu
 mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
-tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 # why: 0.44 does not work with rusqlite_migration yet
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled-sqlcipher", "cache"] }

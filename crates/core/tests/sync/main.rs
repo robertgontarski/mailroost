@@ -6,6 +6,7 @@ mod changes;
 mod folders;
 mod log_leak;
 mod omitted;
+mod quick;
 mod resume;
 mod rig;
 mod selection;

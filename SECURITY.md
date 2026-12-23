@@ -1,8 +1,8 @@
 # Security
 
-Mailroost is an early version (stage 1). It has had no independent security audit, and it has not
-been run against a real Gmail account yet. There are no releases, so only the current `main` branch
-is maintained.
+Mailroost is an early version. It has had no independent security audit. It has been tried on one
+real Gmail account, without the background daemon. There are no releases, so only the current `main`
+branch is maintained.
 
 ## Reporting a problem
 
@@ -26,12 +26,14 @@ and never makes a new key for an existing one.
 ## What it does not protect
 
 - **A program running as you.** Once you have allowed the installed `mailroost` binary to use its
-  keychain entries, any program that can run it, including an AI agent with a shell, can search and
-  read all your mail without a new prompt. It can also read what the commands print.
+  keychain entries, any program that can run it or connect to the daemon's socket, including an AI
+  agent with a shell, can search and read all your mail without a new prompt. It can also read what
+  the commands print.
 - **Someone who can unlock your login keychain**, for example with a backup that holds the keychain
   and the database and with your password.
-- **Memory.** Keys, passwords and mail are in the process memory in clear form while it runs, and
-  are not wiped afterwards. They can also reach swap.
+- **Memory.** Keys, passwords and mail are in process memory in clear form, and are not wiped
+  afterwards. The daemon keeps the database key and the account passwords it has read for as long as
+  it runs. They can also reach swap.
 - **Output you keep.** Terminal scrollback, redirected files and anything you paste elsewhere are not
   encrypted.
 - **A compromised Mac or account.** Malware with your rights or administrator rights is out of scope.
@@ -42,22 +44,48 @@ and never makes a new key for an existing one.
 
 Keep FileVault on.
 
+## The background daemon
+
+Only the daemon opens the database, the keychain and the mail connections. The commands ask it, and
+`account add` sends it the password you typed.
+
+- It listens on a Unix socket, `daemon.sock`, and on no TCP port. The data directory has mode `0700`
+  and the socket `0600`. A connection from another user is closed.
+- A connection names its role, `user` or `agent`, and the daemon decides every request by it. An
+  `agent` may only list accounts, search, read and ask for the status, and only for accounts with
+  agent access. A hidden account or message gets the same answer as one that does not exist.
+- The `mailroost` commands connect as `user`. Mailroost has no agent interface yet.
+
+**What `account agent-access` does not protect against.** The daemon enforces what a role may do, but
+it cannot check who chose the role. An agent with a terminal runs the commands as you, or connects to
+the socket as `user`, and sees every account.
+
+**Message numbers are sequential** across all accounts. Gaps in the numbers an `agent` sees can
+reveal that hidden mail exists.
+
+**The log** holds times, events, account numbers and error codes, and for a crash a source file name
+and line. It never holds passwords, keys, logins, addresses, server or folder names, subjects or
+other mail content.
+
 ## Cloud models
 
 A cloud AI model that reads mail through Mailroost sends it off your computer. Mailroost cannot
-prevent this, and stage 1 has no per-account permission for agents.
+prevent this. Agent access does not stop a model that can run the commands.
 
 ## Access to the mail server
 
 - The connection is TLS from the first byte and the certificate is always verified with the system's
   verifier. There is no switch that turns verification off, no STARTTLS and no unencrypted mode.
 - Mailroost only logs in, reads capabilities, lists folders, opens them read-only (`EXAMINE`),
-  searches and fetches with `BODY.PEEK`, and logs out. It does not change messages, flags, labels or
-  folders.
+  searches and fetches with `BODY.PEEK`, waits for news with `IDLE`, and logs out. It does not change
+  messages, flags, labels or folders. This holds for the daemon too.
+- The daemon connects on its own. While a server cannot be reached, it also tries a bare TCP
+  connection to it, without logging in.
 - This is a property of the program, not of the password. A Gmail app password or an IMAP password
   also allows changes. Protect and revoke it accordingly.
 - A failed or cut-off answer is not treated as a complete one. Local copies are removed only after a
-  complete list from the server, and large removals wait for your consent.
+  complete list from the server, and large removals wait for your consent. The daemon never gives
+  that consent.
 
 ## Untrusted content
 

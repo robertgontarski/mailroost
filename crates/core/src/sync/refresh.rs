@@ -5,17 +5,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 
 use rusqlite::TransactionBehavior;
 
 use super::message::stored_flags;
 use super::plan::Snapshot;
 use super::remote::{Remote, Stop, fetch_each, lost, retried};
-use super::{SyncError, SyncSummary};
+use super::{Paused, SyncError, SyncSummary, pause};
 use crate::db::Database;
-use crate::db::mailboxes::{self, MailboxId, Uid};
+use crate::db::mailboxes::{self, MailboxId, Uid, UidValidity};
 use crate::db::messages;
-use crate::imap::{FetchRequest, FetchedMessage, ImapError, MailSource, UidSet};
+use crate::imap::{FetchRequest, FetchedMessage, ImapError, MailSource, MailboxName, UidSet};
 
 /// Compares every message that was stored before this run and is still on the server. Returns the
 /// folders where nothing was left unread.
@@ -26,13 +27,17 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     folders: &[Snapshot],
     changed: &mut BTreeSet<MailboxId>,
     summary: &mut SyncSummary,
+    between: &mut impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
 ) -> Result<BTreeSet<MailboxId>, SyncError> {
+    // why: the download is over, so nothing of the queue belongs to this run any more
+    let taken = BTreeMap::new();
     let mut compared = BTreeSet::new();
     for snapshot in folders {
         let folder = &snapshot.folder;
         if changed.contains(&folder.id) {
             continue;
         }
+        pause(database, &taken, between).await?;
         let uids: Vec<Uid> = snapshot
             .stored
             .intersection(&snapshot.listed)
@@ -40,12 +45,18 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
             .collect();
         let since = snapshot.changed_since.filter(|_| !gmail);
         let answers = match since {
-            Some(since) => changed_only(remote, snapshot, &uids, since).await,
+            Some(since) => {
+                let at = (&folder.name, snapshot.uidvalidity);
+                changed_only(remote, at, &uids, since).await
+            }
             None => Ok(None),
         };
         let answers = match answers {
             Ok(Some(answers)) => Ok(answers),
-            Ok(None) => every_one(remote, gmail, snapshot, &uids).await,
+            Ok(None) => {
+                let between = async || pause(database, &taken, between).await;
+                every_one(remote, gmail, snapshot, &uids, between).await
+            }
             Err(stop) => Err(stop),
         };
         let answers = match answers {
@@ -58,7 +69,8 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
             }
         };
         summary.unchecked += answers.unreadable;
-        summary.updated += store(database, gmail, snapshot, &answers.found)?;
+        let at = (folder.id, snapshot.uidvalidity);
+        summary.updated += store(database, gmail, at, &answers.found)?;
         if answers.complete && snapshot.complete {
             compared.insert(folder.id);
         }
@@ -68,18 +80,18 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
 
 /// What the server told about the stored messages of one folder.
 #[derive(Default)]
-struct Answers {
-    found: BTreeMap<Uid, FetchedMessage>,
-    unreadable: u64,
+pub(super) struct Answers {
+    pub(super) found: BTreeMap<Uid, FetchedMessage>,
+    pub(super) unreadable: u64,
     /// No message that needed an answer is without one.
-    complete: bool,
+    pub(super) complete: bool,
 }
 
 /// One request for what changed, however large the folder is. `None` when the server does not
 /// answer it in a usable way, so that everything has to be compared.
-async fn changed_only<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
+pub(super) async fn changed_only<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     remote: &mut Remote<S, C>,
-    snapshot: &Snapshot,
+    (name, uidvalidity): (&MailboxName, UidValidity),
     uids: &[Uid],
     since: NonZeroU64,
 ) -> Result<Option<Answers>, Stop> {
@@ -89,8 +101,6 @@ async fn changed_only<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     let mut request = FetchRequest::new(UidSet::range(first, last));
     request.flags = true;
     request.changed_since = Some(since);
-    let name = &snapshot.folder.name;
-    let uidvalidity = snapshot.uidvalidity;
     let mut fetched = match retried(async || remote.fetch(name, uidvalidity, &request).await).await
     {
         Ok(fetched) => fetched,
@@ -118,6 +128,7 @@ async fn every_one<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     gmail: bool,
     snapshot: &Snapshot,
     uids: &[Uid],
+    between: impl AsyncFnMut() -> Result<(), SyncError>,
 ) -> Result<Answers, Stop> {
     let wanted = |set: UidSet| {
         let mut request = FetchRequest::new(set);
@@ -138,6 +149,7 @@ async fn every_one<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
             }
             None => answers.unreadable += 1,
         },
+        between,
     )
     .await?;
     answers.complete = answers.found.len() == uids.len();
@@ -178,18 +190,18 @@ pub(super) fn remember(
 }
 
 /// Returns how many messages changed.
-fn store(
+pub(super) fn store(
     database: &mut Database,
     gmail: bool,
-    snapshot: &Snapshot,
+    (mailbox, uidvalidity): (MailboxId, UidValidity),
     found: &BTreeMap<Uid, FetchedMessage>,
 ) -> Result<u64, SyncError> {
     let transaction = database
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut updated = 0;
-    for (position, id, flags) in messages::locations(&transaction, snapshot.folder.id)? {
-        if position.uidvalidity != snapshot.uidvalidity {
+    for (position, id, flags) in messages::locations(&transaction, mailbox)? {
+        if position.uidvalidity != uidvalidity {
             continue;
         }
         let Some(message) = found.get(&position.uid) else {

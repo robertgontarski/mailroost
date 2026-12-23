@@ -1,0 +1,7 @@
+//! The daemon over its socket, against the fake server and a real SQLCipher database.
+
+mod access;
+mod leak;
+mod rig;
+mod schedule;
+mod socket;

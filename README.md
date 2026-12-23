@@ -4,30 +4,33 @@
 
 Mailroost is a local mail client for macOS, meant for people and AI agents. The `mailroost` command
 downloads the mail of a Gmail or IMAP account into an encrypted database on your Mac, then searches
-and reads it without a network.
+and reads it without a network. A background daemon keeps that copy up to date.
 
 > [!WARNING]
 > **A cloud AI model that reads your mail sends it off your computer.** If an agent or assistant
 > that runs in the cloud uses `mailroost`, or you paste its output into one, every message it reads
-> is sent to that provider. Stage 1 has no setting that hides an account or a message from a program
-> that can run `mailroost`.
+> is sent to that provider. No setting hides an account or a message from a program that can run
+> `mailroost`, `account agent-access` included.
 
 ## Status
 
-This is stage 1, an early version. There are no releases; you build it from source.
+This is an early version: stage 1 and the background daemon, the first part of stage 2. There are no
+releases; you build it from source. If you used stage 1, read [Upgrading](#upgrading) before you run
+this version.
 
-**It has been tried on one real Gmail account so far, with the newest 500 messages.** Everything
-else about Gmail described here follows the code, which was written from documentation and tested
-against a fake server. Try it on a test account first.
+**Stage 1 has been tried on one real Gmail account so far, with the newest 500 messages.** The daemon
+has not been tried on a real account, and neither its start by `launchd` nor its behaviour after
+sleep has been tried on a real Mac. What is said here about Gmail otherwise follows the code, which
+was written from documentation and tested against a fake server. Try it on a test account first.
 
-Stage 1 never changes anything on the mail server. It does **not**:
+This version never changes anything on the mail server. It does **not**:
 
 - send, write, delete, move or label mail, or mark it as read
 - download or open attachments (it only lists them)
-- run in the background, or offer MCP or a graphical app
+- offer MCP or a graphical app
 - group messages into threads
 - sign in with OAuth, or support Outlook
-- change or remove an account once it is added
+- change the server, login or password of an account, or remove an account
 
 ## Requirements
 
@@ -46,7 +49,12 @@ In a clone of this repository:
 cargo install --path crates/cli --locked
 ```
 
-This puts one binary, `mailroost`, into `~/.cargo/bin`, which has to be on your `PATH`.
+This puts one binary, `mailroost`, into `~/.cargo/bin`, which has to be on your `PATH`. Then start
+the background daemon, which most commands need:
+
+```sh
+mailroost daemon install
+```
 
 Use that one installed binary for your daily work, not `cargo run` or a fresh build in `target/`.
 macOS remembers your permission to use a keychain entry **per binary**, so every rebuilt or
@@ -55,6 +63,27 @@ reinstalled binary asks again, even if you chose "Always Allow" before. When mac
 
 Do not set `OPENSSL_DIR` or `OPENSSL_LIB_DIR` while building. With them the database encryption is
 built against that OpenSSL instead of Apple's CommonCrypto.
+
+## Upgrading
+
+**Back up the database before you run this version on a stage 1 database.** The database is upgraded
+when this version first opens it. The stage 1 program then refuses it, and there is no way back. While
+no `mailroost` command is running, copy the data directory:
+
+```sh
+cp -a ~/Library/Application\ Support/mailroost ~/mailroost-backup
+```
+
+The copy is encrypted with the same key, which stays in your keychain.
+
+After **every** update, install the daemon again, so that it restarts with the new program:
+
+```sh
+cargo install --path crates/cli --locked
+mailroost daemon install
+```
+
+The keychain asks again for each rebuilt binary.
 
 ## Set up Gmail
 
@@ -77,6 +106,44 @@ stop using it.
 
 `mailroost --help` and `mailroost <command> --help` list the options.
 
+Only the daemon opens the database, the keychain and the mail connections. Every command asks it,
+except `daemon install`, `daemon uninstall` and `daemon run`. When it is not running, a command says
+so and exits with code 9.
+
+### `daemon`
+
+```sh
+mailroost daemon install
+mailroost daemon status
+mailroost daemon uninstall
+mailroost daemon run
+```
+
+- `install` writes `~/Library/LaunchAgents/com.mailroost.daemon.plist` and has `launchd` start the
+  daemon now and at every login, and start it again when it ends. The file names the binary that ran
+  `install`, so use the installed one. macOS may ask whether it may use the keychain.
+- `uninstall` stops the daemon and removes that file. Stored mail and accounts are kept.
+- `status` shows whether the daemon runs, waits for the keychain or cannot use the database (exit
+  code 6), and how each account is doing. It lists the removals that the last full run since the
+  daemon started has held back.
+- `run` runs the daemon in this terminal until you interrupt it.
+
+**When mail arrives.** A new account waits for your first `mailroost sync`. After that the daemon
+works by itself:
+
+- It waits for news of `INBOX` with IMAP `IDLE`, where the server offers it. News starts a quick pass
+  over the synchronized folders for new mail. A quick pass also runs every 45 seconds.
+- A full run every 30 minutes does what `sync` does, removals included, within the remembered limit.
+  It never deletes what is [held back](#sync).
+- After a network or server failure it waits and tries again, from 5 seconds up to 5 minutes.
+
+**A refused password** pauses that account until you run `mailroost sync`. A restart of the daemon
+also tries it once more.
+
+**The log** is `daemon.log` in the data directory. A line holds a time and an event, and for some an
+account number or an error code, never a name, an address or anything from a mail. At 1 MiB it is
+renamed to `daemon.log.1`, which replaces the older one.
+
 ### `account add`
 
 ```sh
@@ -84,7 +151,8 @@ mailroost account add
 mailroost account add --host imap.example.com --port 993 --login you@example.com
 ```
 
-Logs in once and saves the account only if that succeeds. The password is typed at a hidden prompt
+Logs in once and saves the account only if that succeeds. Nothing is downloaded until you run
+`mailroost sync`. The password is typed at a hidden prompt
 or read from standard input; never put it on the command line. Missing values are asked for. When
 standard input is not a terminal, `--host` and `--login` are required. For a Gmail host, the spaces
 in a 16-letter app password are removed for you.
@@ -93,6 +161,21 @@ You can add several accounts. `folders`, `sync` and `search` always cover all of
 
 There is no command to change a stored password or to remove an account. To start over, see
 [Starting over](#starting-over).
+
+### `account list` and `account agent-access`
+
+```sh
+mailroost account list
+mailroost account list --json
+mailroost account agent-access 1 on
+mailroost account agent-access 1 off
+```
+
+`list` shows each account with its number and whether agent access is on. It is **off** by default.
+
+The switch says which accounts a connection in the daemon's `agent` role may see. Mailroost has no
+agent interface yet, so changing it has no effect that you or an agent can see. It does **not** limit
+an agent that runs `mailroost` commands: see [SECURITY.md](SECURITY.md).
 
 ### `folders`
 
@@ -114,8 +197,13 @@ mailroost sync --allow-mass-delete
 ```
 
 Downloads new mail, newest first, updates read status and Gmail labels, and removes local copies of
-mail that is gone from the server. Progress goes to standard error and a summary for each account to
-standard output. An interrupted `sync` can simply be run again. Only one `sync` can run at a time.
+mail that is gone from the server. The daemon does the work. Progress goes to standard error and a
+summary for each account to standard output. Synchronizations run one after another, so `sync` may
+first wait for one under way. A `sync` that seems to stand still may be waiting for a keychain
+dialog, which `mailroost daemon status` shows.
+
+Interrupting `sync` stops that run, and you can run it again. Once a first `sync` has saved progress
+in a folder, the daemon also goes on with the account by itself.
 
 **How much is downloaded.** Without an option the whole history is downloaded. `--limit`, `--since`
 and `--full` exclude each other, apply to **each account separately**, and are **remembered** for
@@ -140,7 +228,7 @@ later runs until you give another one.
 
 - Gmail: only All Mail. Labels are stored with each message, so a message with several labels
   appears once. **Mail in Trash and Spam is not kept:** a message you move there disappears from the
-  local database at a later `sync`. A large move is held back first, as described below.
+  local database at a later `sync` or full run of the daemon. A large move is held back first, as described below.
 - Other IMAP servers: every folder that can be opened, except junk and trash. These are recognized
   by the role the server gives them, or, when it gives that role to no folder, by the names `Junk`,
   `Spam`, `Trash` and `Kosz`. Mail you move to junk or trash is removed locally in the same way. The
@@ -148,7 +236,8 @@ later runs until you give another one.
 
 **When removal is held back.** Local copies are removed only after the server sent a complete list
 of a folder. A large or suspicious loss is not taken on trust: the copies are kept, the summary says
-why, and `sync` ends with exit code 7 (8 if the run is also incomplete).
+why, and `sync` ends with exit code 7 (8 if the run is also incomplete). The daemon holds back the
+same removals and shows them in `daemon status`; only `sync --allow-mass-delete` deletes them.
 
 | Held because | `--allow-mass-delete` removes it |
 | --- | --- |
@@ -243,12 +332,15 @@ text-direction characters removed, but it does not mark what is untrusted. See
 | 6 | database, key or stored password |
 | 7 | a removal of stored mail was held back |
 | 8 | synchronization is incomplete |
+| 9 | the background daemon is not running |
 
 ## Where your data is
 
 | What | Where |
 | --- | --- |
 | Encrypted database and its `-wal` and `-shm` files, lock files | `~/Library/Application Support/mailroost/` |
+| The daemon's socket `daemon.sock` and its log `daemon.log`, `daemon.log.1` | the same directory |
+| What starts the daemon at login | `~/Library/LaunchAgents/com.mailroost.daemon.plist` |
 | Database key | login keychain, service `mailroost`, entry `db-key:v1` |
 | Account passwords | login keychain, service `mailroost`, entries `imap:<uuid>` |
 
@@ -259,8 +351,8 @@ search index. FileVault should stay on. What the encryption does and does not pr
 ## If the key is lost
 
 Without its key the database cannot be opened, by you or by anyone else. There is no recovery
-password. Mailroost does not replace the database or create a new key for it; it stops with an error
-and leaves the files as they are. First make sure the keychain is unlocked and that you did not deny
+password. Mailroost does not replace the database or create a new key for it; it reports an error,
+also in `mailroost daemon status`, and leaves the files as they are. First make sure the keychain is unlocked and that you did not deny
 the access prompt.
 
 If the key is really gone, for example after moving the data directory to another Mac without the
@@ -269,10 +361,12 @@ longer on the server cannot be downloaded again.
 
 ## Starting over
 
-Move the data directory away, then add the accounts and run `sync` again:
+Stop the daemon, move the data directory away, then start it, add the accounts and run `sync` again:
 
 ```sh
+mailroost daemon uninstall
 mv ~/Library/Application\ Support/mailroost ~/mailroost-old
+mailroost daemon install
 mailroost account add
 mailroost sync
 ```
@@ -283,6 +377,7 @@ keychain; you can remove them in Keychain Access.
 ## Uninstall
 
 ```sh
+mailroost daemon uninstall
 cargo uninstall mailroost-cli
 ```
 

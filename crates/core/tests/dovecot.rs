@@ -8,13 +8,16 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mailroost_core::db::Database;
 use mailroost_core::db::accounts::{self, AccountKind, AccountRowId, NewAccount, SyncLimit};
 use mailroost_core::db::mailboxes;
 use mailroost_core::db::messages;
-use mailroost_core::imap::{ImapError, ImapSource, MailSource as _, ServerConfig};
+use mailroost_core::imap::{
+    IdleOutcome, IdleTimings, ImapError, ImapSource, MailSource as _, MailboxName, ServerConfig,
+};
 use mailroost_core::secret_store::{AccountId, InMemorySecretStore, Secret};
 use mailroost_core::sync::{SyncOptions, SyncSummary, sync_account};
 use mailroost_testkit::{CertificateKind, Identity};
@@ -23,7 +26,8 @@ use tempfile::TempDir;
 use testcontainers::core::IntoContainerPort as _;
 use testcontainers::runners::AsyncRunner as _;
 use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt as _};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -305,6 +309,100 @@ fn dovecot_full_run_unread_mail_deletion_and_a_new_uidvalidity() {
         );
         assert!(read_on_the_server(&dovecot, "Archive").await.is_empty());
 
+        dovecot.container.rm().await.expect("remove the container");
+    });
+}
+
+/// Passes connections on to the server and counts what the server sends.
+async fn counting_proxy(target: NonZeroU16) -> (NonZeroU16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a local port");
+    let port = listener.local_addr().expect("an address").port();
+    let answers = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&answers);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect((Ipv4Addr::LOCALHOST, target.get()))
+                .await
+                .expect("the server");
+            let counted = Arc::clone(&counted);
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let upward = tokio::io::copy(&mut from_client, &mut to_server);
+                let downward = async {
+                    let mut buffer = vec![0; 16 * 1024];
+                    while let Ok(read @ 1..) = from_server.read(&mut buffer).await {
+                        if to_client.write_all(&buffer[..read]).await.is_err() {
+                            break;
+                        }
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                tokio::select! {
+                    _ = upward => {}
+                    () = downward => {}
+                }
+            });
+        }
+    });
+    (NonZeroU16::new(port).expect("a port"), answers)
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn dovecot_idle_announces_a_new_message() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let dovecot = Dovecot::start().await;
+        let (port, answers) = counting_proxy(dovecot.port).await;
+        let mut config = ServerConfig::new("127.0.0.1", port);
+        config.extra_roots = vec![dovecot.ca.clone()];
+        let mut source = ImapSource::new(config);
+        source
+            .login(USER, &Secret::new(dovecot.password.as_str()))
+            .await
+            .expect("login");
+        let inbox = MailboxName::new("INBOX").expect("a name");
+        source.examine(&inbox).await.expect("examine");
+        let timings = IdleTimings {
+            renewal: Duration::from_secs(60),
+            reply: Duration::from_secs(30),
+        };
+        // why: asks for the capabilities, so that the next wait sends `IDLE` and nothing else
+        source
+            .idle(timings, std::future::ready(()))
+            .await
+            .expect("a first wait");
+        let mut setup = dovecot.connect().await.expect("connect");
+        let before = answers.load(Ordering::SeqCst);
+
+        let waiting =
+            tokio::spawn(async move { source.idle(timings, std::future::pending::<()>()).await });
+        let started = Instant::now();
+        while answers.load(Ordering::SeqCst) == before {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "IDLE got no answer"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the wait ended before the mail came"
+        );
+        append(&mut setup, "INBOX", PLAIN).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(45), waiting)
+            .await
+            .expect("the message is announced")
+            .expect("the wait")
+            .expect("IDLE");
+
+        assert_eq!(outcome, IdleOutcome::Changed);
         dovecot.container.rm().await.expect("remove the container");
     });
 }

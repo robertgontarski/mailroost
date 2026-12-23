@@ -4,6 +4,9 @@
 //! it runs. It shares no code and no parser with the client it tests. It runs on its own thread, so
 //! it serves synchronous and asynchronous tests alike.
 //!
+//! Besides what reading needs it answers `IDLE`, `APPEND`, `SELECT` and `UID MOVE`, and a
+//! [`Fault`] can break any of them off before, during or after the change.
+//!
 //! ```
 //! use mailroost_testkit::{FakeServer, Folder, Message, Store};
 //!
@@ -24,6 +27,8 @@ mod fetch;
 mod mime;
 mod server;
 mod store;
+mod view;
+mod write;
 
 pub use certificate::{CertificateKind, Identity};
 pub use fault::{Action, Fault};

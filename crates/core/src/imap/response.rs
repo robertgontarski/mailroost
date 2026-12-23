@@ -169,6 +169,7 @@ pub(super) enum Untagged {
     List(Option<ListedMailbox>),
     Search(Vec<u32>),
     Exists(u32),
+    Expunge,
     UidValidity(u32),
     UidNext(u32),
     HighestModSeq(u64),
@@ -244,6 +245,7 @@ pub(super) fn convert(response: &Response<'_>) -> Untagged {
         ),
         Response::MailboxData(MailboxDatum::Search(uids)) => Untagged::Search(uids.clone()),
         Response::MailboxData(MailboxDatum::Exists(count)) => Untagged::Exists(*count),
+        Response::Expunge(_) => Untagged::Expunge,
         Response::Data { outcome, .. } => match outcome.code {
             Some(ResponseCode::UidValidity(value)) => Untagged::UidValidity(value),
             Some(ResponseCode::UidNext(value)) => Untagged::UidNext(value),

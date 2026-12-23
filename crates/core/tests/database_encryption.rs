@@ -404,3 +404,50 @@ fn the_database_is_encrypted_with_commoncrypto() {
 
     assert_eq!(provider, "commoncrypto");
 }
+
+#[test]
+fn a_database_of_stage_1_opens_with_its_data_and_agent_access_off() {
+    let secrets = InMemorySecretStore::new();
+    let keyed = TempDir::new().expect("temporary directory");
+    drop(Database::open(keyed.path(), &secrets).expect("make a key"));
+    let directory = TempDir::new().expect("temporary directory");
+    let old = connect_with(&directory.path().join(DB), &secrets.get(&KEY).expect("key"));
+    old.execute_batch(include_str!("../src/db/migrations/0001_initial_schema.sql"))
+        .expect("the schema of stage 1");
+    old.execute_batch(
+        "INSERT INTO account (id, uuid, kind, host, port, login, sync_limit_count)
+             VALUES (7, '0f9d3f4e-8a41-4c53-9d6e-0d5a3b1c2e4f', 'imap', 'imap.example.test',
+                     993, 'user', 500);
+         INSERT INTO message (id, account_id, size, body_state) VALUES (3, 7, 10, 'complete');
+         INSERT INTO message_text (message_id, subject, body) VALUES (3, 'kept', 'stored before');
+         PRAGMA user_version = 1;",
+    )
+    .expect("the data of stage 1");
+    drop(old);
+
+    let database = Database::open(directory.path(), &secrets).expect("open");
+
+    let connection = database.connection();
+    let accounts = accounts::list(connection).expect("accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(
+        (accounts[0].row_id.0, accounts[0].login.as_str()),
+        (7, "user")
+    );
+    assert!(!accounts[0].agent_access);
+    let kept = messages::read(connection, messages::MessageId(3))
+        .expect("read")
+        .expect("the message");
+    assert_eq!(
+        (kept.text.subject.as_str(), kept.text.body.as_str()),
+        ("kept", "stored before")
+    );
+    let found: i64 = connection
+        .query_row(
+            "SELECT rowid FROM message_fts WHERE message_fts MATCH 'before'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("still indexed");
+    assert_eq!(found, 3);
+}

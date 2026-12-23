@@ -2,10 +2,8 @@
 
 use std::io::{self, Write};
 
-use mailroost_core::db::DbError;
-use mailroost_core::imap::{ImapError, ImapErrorKind};
-use mailroost_core::secret_store::SecretError;
-use mailroost_core::sync::SyncError;
+use mailroost_daemon::client::ClientError;
+use mailroost_daemon::protocol::{self, FailureKind};
 
 use crate::Exit;
 use crate::terminal;
@@ -47,44 +45,27 @@ impl From<io::Error> for Failure {
     }
 }
 
-impl From<DbError> for Failure {
-    fn from(error: DbError) -> Self {
-        Self::new(Exit::Database, error.to_string())
+impl From<protocol::Failure> for Failure {
+    fn from(failure: protocol::Failure) -> Self {
+        let exit = match failure.kind {
+            FailureKind::Other => Exit::Failure,
+            FailureKind::Usage => Exit::Usage,
+            FailureKind::NotFound => Exit::NotFound,
+            FailureKind::Authentication => Exit::Authentication,
+            FailureKind::Server => Exit::Server,
+            FailureKind::Database => Exit::Database,
+        };
+        Self::new(exit, failure.message)
     }
 }
 
-impl From<SecretError> for Failure {
-    fn from(error: SecretError) -> Self {
-        Self::new(Exit::Database, error.to_string())
-    }
-}
-
-impl From<ImapError> for Failure {
-    fn from(error: ImapError) -> Self {
-        Self::new(imap_exit(error), error.to_string())
-    }
-}
-
-impl From<SyncError> for Failure {
-    fn from(error: SyncError) -> Self {
+impl From<ClientError> for Failure {
+    fn from(error: ClientError) -> Self {
         let exit = match error {
-            SyncError::AlreadyRunning => Exit::Failure,
-            SyncError::Lock(_) | SyncError::Db(_) => Exit::Database,
-            SyncError::UnknownAccount => Exit::NotFound,
-            SyncError::Imap(error) => imap_exit(error),
-            SyncError::AllMailMissing
-            | SyncError::NotGmail
-            | SyncError::ServerRefused(_)
-            | SyncError::TooManyFailures => Exit::Server,
+            ClientError::Failed(failure) => return failure.into(),
+            ClientError::NotRunning => Exit::DaemonDown,
+            _ => Exit::Failure,
         };
         Self::new(exit, error.to_string())
-    }
-}
-
-fn imap_exit(error: ImapError) -> Exit {
-    if error.kind == ImapErrorKind::LoginRefused {
-        Exit::Authentication
-    } else {
-        Exit::Server
     }
 }

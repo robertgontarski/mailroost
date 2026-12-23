@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli", "crates/testkit"]
+members = ["crates/core", "crates/daemon", "crates/cli", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,8 @@ publish = false
 [workspace.dependencies]
 log = "0.4"
 rustls = { version = "0.23.46", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 tokio = "1"
 tokio-rustls = { version = "0.26.6", default-features = false }

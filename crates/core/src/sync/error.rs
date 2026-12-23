@@ -21,6 +21,8 @@ pub enum SyncError {
     Imap(ImapError),
     /// Many requests or messages failed in a row.
     TooManyFailures,
+    /// The caller ended the run between two batches.
+    Stopped,
     Db(DbError),
 }
 
@@ -46,6 +48,9 @@ impl fmt::Display for SyncError {
                 "too many failures in a row; what was downloaded is kept, try again later",
             ),
             Self::Db(error) => error.fmt(f),
+            Self::Stopped => {
+                f.write_str("synchronization was stopped; what was downloaded is kept")
+            }
         }
     }
 }

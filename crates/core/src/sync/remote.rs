@@ -233,6 +233,7 @@ pub(super) async fn fetch_each<S: MailSource, C: AsyncFnMut() -> Result<S, ImapE
     uids: &[Uid],
     wanted: impl Fn(UidSet) -> FetchRequest,
     mut answered: impl FnMut(Uid, Option<FetchedMessage>),
+    mut between: impl AsyncFnMut() -> Result<(), SyncError>,
 ) -> Result<(), Stop> {
     let mut work: Vec<(&[Uid], u32)> = uids.chunks(BATCH).map(|batch| (batch, 0)).collect();
     let mut failures = 0;
@@ -269,6 +270,9 @@ pub(super) async fn fetch_each<S: MailSource, C: AsyncFnMut() -> Result<S, ImapE
                 }
             }
         }
+        if !work.is_empty() {
+            between().await.map_err(Stop::End)?;
+        }
     }
     Ok(())
 }
@@ -299,6 +303,7 @@ pub(super) async fn fetch_each_asking_again<
                 left.remove(&uid);
                 answered(uid, message);
             },
+            async || Ok(()),
         )
         .await?;
     }
