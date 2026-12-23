@@ -76,6 +76,10 @@ cp -a ~/Library/Application\ Support/mailroost ~/mailroost-backup
 
 The copy is encrypted with the same key, which stays in your keychain.
 
+The upgrade also records which messages belong to one conversation. The database can grow to about twice
+its size, and the upgrade needs free disk space of about three times its size while it runs. In a test
+with 200,000 made-up messages it took a few seconds; it has not been measured on a real mailbox.
+
 After **every** update, install the daemon again, so that it restarts with the new program:
 
 ```sh

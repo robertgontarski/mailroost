@@ -10,4 +10,5 @@ mod quick;
 mod resume;
 mod rig;
 mod selection;
+mod threads;
 mod uidvalidity;

@@ -5,7 +5,9 @@ mod key;
 pub mod mailboxes;
 pub mod messages;
 pub mod queue;
+mod references;
 mod schema;
+pub mod threads;
 mod values;
 
 use std::fmt::Write as _;
