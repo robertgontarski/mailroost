@@ -22,6 +22,8 @@ imap-proto = "0.17"
 # why: async-imap writes the password and mail content at TRACE; this removes that level from
 # every build
 log = { workspace = true, features = ["max_level_debug", "release_max_level_debug"] }
+# why: the default features write the host name of the computer into the mail
+mail-builder = { version = "=2.0.2", default-features = false }
 mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"

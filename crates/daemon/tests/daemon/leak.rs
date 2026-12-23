@@ -2,16 +2,18 @@
 //! password nor anything from a mail.
 
 use std::num::NonZeroU16;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use log::{LevelFilter, Log, Metadata, Record};
 use mailroost_daemon::client::ClientError;
-use mailroost_daemon::protocol::{Password, Request, Response, Role};
+use mailroost_daemon::protocol::{DraftStart, Password, Person, Request, Response, Role};
 use mailroost_daemon::server::Timings;
 use mailroost_testkit::{Action, Fault, Folder, Message, Structure};
 
-use crate::rig::{Daemon, PASSWORD, Server, USER, eventually, quiet, store_with, sync_request};
+use crate::rig::{
+    Daemon, PASSWORD, Server, USER, drafts_store, eventually, quiet, store_with, sync_request,
+};
 
 const CONTENT: &str = "sentinel-content-9qk31";
 const FOLDER: &str = "sentinel-folder-7pz";
@@ -35,11 +37,19 @@ impl Log for Capture {
 
 static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
 
+/// Makes [`CAPTURE`] the logger of this test binary, which the tests here share.
+fn capture() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&CAPTURE).expect("the only logger of this test binary");
+        log::set_max_level(LevelFilter::Trace);
+    });
+    log::debug!("the logger listens");
+}
+
 #[test]
 fn neither_the_password_nor_mail_content_reaches_a_log_or_an_error_of_the_daemon() {
-    log::set_logger(&CAPTURE).expect("the only logger of this test binary");
-    log::set_max_level(LevelFilter::Trace);
-    log::debug!("the logger listens");
+    capture();
     let broken = || {
         Message::new(format!(
             "From: {CONTENT} <{CONTENT}@example.test>\n\
@@ -125,5 +135,107 @@ fn neither_the_password_nor_mail_content_reaches_a_log_or_an_error_of_the_daemon
     for line in seen {
         assert!(!line.contains(PASSWORD), "the password in: {line}");
         assert!(!line.contains(CONTENT), "mail content in: {line}");
+    }
+}
+
+const DRAFT: &str = "sentinel-draft-3vq8";
+
+#[test]
+fn nothing_of_a_draft_reaches_a_log_or_an_error_of_the_daemon() {
+    capture();
+    let mut store = drafts_store(&["first"]);
+    store.add(
+        "INBOX",
+        Message::new(format!(
+            "From: {DRAFT} <{DRAFT}@example.test>\n\
+             Subject: {DRAFT} question\n\
+             Message-ID: <{DRAFT}@example.test>\n\
+             \n\
+             answered {DRAFT}\n"
+        )),
+    );
+    let server = Server::start_for_drafts(store);
+    let daemon = Daemon::started(&[&server], quiet());
+    daemon.add(&server);
+    daemon.sync();
+    let person = |address: &str| {
+        vec![Person {
+            name: Some(DRAFT.to_owned()),
+            address: address.to_owned(),
+        }]
+    };
+    let create = |address: &str| Request::CreateDraft {
+        start: DraftStart::New {
+            account: USER.to_owned(),
+            subject: format!("{DRAFT} subject"),
+        },
+        to: Some(person(address)),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        text: format!("{DRAFT} text"),
+    };
+    let update = |id: i64| Request::UpdateDraft {
+        id,
+        to: Some(person(&format!("{DRAFT}@example.test"))),
+        cc: None,
+        bcc: None,
+        subject: Some(format!("{DRAFT} new subject")),
+        text: Some(format!("{DRAFT} new text")),
+    };
+    let address = format!("{DRAFT}@example.test");
+    let mut errors = Vec::new();
+    let mut ask = |request: &Request| match daemon.call(Role::Agent, request) {
+        Ok(Response::Draft(saved)) => saved.id,
+        Ok(_) => panic!("an unexpected answer"),
+        Err(error) => {
+            errors.push(format!("{error} {error:?}"));
+            None
+        }
+    };
+    let allow = Request::AgentAccess {
+        account: 1,
+        allowed: true,
+    };
+    assert!(daemon.call(Role::User, &allow).is_ok());
+
+    let id = ask(&create(&address)).expect("a new draft");
+    let id = ask(&update(id)).expect("a new version");
+    ask(&create(&format!("{DRAFT}>, <eve@example.test")));
+    for fault in [
+        Fault::new("APPEND", Action::No(None)),
+        Fault::new("APPEND", Action::Drop).always(),
+        Fault::new("APPEND", Action::DropInContent).always(),
+        Fault::new("LOGIN", Action::Bye(None)),
+    ] {
+        server.inject(fault.clone());
+        ask(&create(&address));
+        server.clear_faults();
+        server.inject(fault);
+        ask(&update(id));
+        server.clear_faults();
+    }
+    server.inject(Fault::new("UID MOVE", Action::No(None)));
+    let newer = ask(&update(id)).expect("a new version beside the old one");
+    server.update(|store| store.expunge("Drafts", store.folder("Drafts").uid_next - 1));
+    ask(&update(newer));
+    ask(&update(999));
+
+    let log = daemon.log();
+    for event in ["draft saved", "draft replaced", "draft failed"] {
+        assert!(log.contains(event), "{event} is missing: {log}");
+    }
+    assert_eq!(errors.len(), 11, "{errors:?}");
+    for secret in [PASSWORD, DRAFT, USER] {
+        assert!(!log.contains(secret), "{secret} in the log: {log}");
+    }
+    let mut seen = CAPTURE
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    seen.extend(errors);
+    for line in seen {
+        assert!(!line.contains(PASSWORD), "the password in: {line}");
+        assert!(!line.contains(DRAFT), "a draft in: {line}");
     }
 }

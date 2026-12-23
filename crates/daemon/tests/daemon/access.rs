@@ -174,3 +174,85 @@ fn an_answer_to_an_agent_carries_no_account_number() {
         }
     }
 }
+
+const TOO_LARGE: &str =
+    "a search of an agent takes at most 1 KiB and 32 words in `text` and in `from`";
+
+fn search(
+    daemon: &Daemon,
+    role: Role,
+    text: &str,
+    from: Option<&str>,
+) -> Result<Response, ClientError> {
+    let request = Request::Search {
+        text: text.to_owned(),
+        from: from.map(str::to_owned),
+        max: None,
+    };
+    daemon.call(role, &request)
+}
+
+fn words(count: usize, between: &str) -> String {
+    vec!["zylbert"; count].join(between)
+}
+
+#[test]
+fn a_search_of_an_agent_takes_exactly_its_limits_and_nothing_above_them() {
+    let server = Server::start(store_with(&["only"]));
+    let daemon = Daemon::started(&[&server], quiet());
+    daemon.add(&server);
+    let address = |bytes: usize| format!("{}@example.com", "a".repeat(bytes - 12));
+    let quoted = |count| format!("\"{}\"", words(count, " "));
+    let within = [
+        ("1 KiB of text", "a".repeat(1024), None),
+        ("1 KiB of two-byte letters", "ł".repeat(512), None),
+        ("1 KiB of from", String::new(), Some(address(1024))),
+        ("32 words", words(32, " "), None),
+        ("32 words in quotes", quoted(32), None),
+        ("32 words joined", words(32, "-"), None),
+        ("32 words in from", String::new(), Some(words(32, "."))),
+    ];
+    let above = [
+        ("1 KiB and a byte of text", "a".repeat(1025), None),
+        ("two-byte letters", "ł".repeat(513), None),
+        (
+            "1 KiB and a byte of from",
+            String::new(),
+            Some(address(1025)),
+        ),
+        ("33 words", words(33, " "), None),
+        ("33 words in quotes", quoted(33), None),
+        ("33 words joined by hyphens", words(33, "-"), None),
+        ("33 words joined by dots", words(33, "."), None),
+        ("33 words in from", String::new(), Some(words(33, "."))),
+    ];
+
+    for (case, text, from) in within {
+        let answer = search(&daemon, Role::Agent, &text, from.as_deref());
+
+        assert!(matches!(answer, Ok(Response::Found(_))), "{case}");
+    }
+    for (case, text, from) in above {
+        let refused = failure(search(&daemon, Role::Agent, &text, from.as_deref()));
+        let of_the_user = search(&daemon, Role::User, &text, from.as_deref());
+
+        assert_eq!(refused.kind, FailureKind::Usage, "{case}");
+        assert_eq!(refused.message, TOO_LARGE, "{case}");
+        assert!(matches!(of_the_user, Ok(Response::Found(_))), "{case}");
+    }
+}
+
+#[test]
+fn a_search_over_the_limit_is_refused_alike_whether_or_not_a_closed_account_holds_the_word() {
+    let server = Server::start(store_with(&["zylbert"]));
+    let holding = Daemon::started(&[&server], quiet());
+    holding.add(&server);
+    holding.sync();
+    let empty = Daemon::started(&[], quiet());
+
+    let [held, missing] = [&holding, &empty]
+        .map(|daemon| failure(search(daemon, Role::Agent, &words(33, " "), None)));
+
+    assert!(held == missing);
+    assert_eq!(held.message, TOO_LARGE);
+}

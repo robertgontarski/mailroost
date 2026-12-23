@@ -1,4 +1,20 @@
-//! Modified UTF-7 (RFC 3501 5.1.3), used by folder names and Gmail labels.
+//! Folder names: modified UTF-7 (RFC 3501 5.1.3), which Gmail labels use too, and the usual names
+//! that stand in for a role the server does not mark.
+
+pub(crate) const USUAL_TRASH: [&str; 2] = ["Trash", "Kosz"];
+
+/// What the usual names are compared with: the name of a folder directly under `INBOX` without
+/// that parent, and any other name as it is.
+pub(crate) fn usual_leaf<'a>(name: &'a str, delimiter: Option<&str>) -> &'a str {
+    delimiter
+        .and_then(|delimiter| name.split_once(delimiter))
+        .filter(|(parent, _)| parent.eq_ignore_ascii_case("INBOX"))
+        .map_or(name, |(_, leaf)| leaf)
+}
+
+pub(crate) fn is_one_of(leaf: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| leaf.eq_ignore_ascii_case(name))
+}
 
 /// The readable form of a name. A name that is not valid modified UTF-7 is returned unchanged.
 pub(super) fn decode(raw: &str) -> String {

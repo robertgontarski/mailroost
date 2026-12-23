@@ -1,6 +1,8 @@
-//! Read-only access to an IMAP server.
+//! Access to an IMAP server. [`MailSource`] changes nothing there; the only changes are those of
+//! [`DraftStore`].
 
 mod date;
+mod drafts;
 mod error;
 mod guard;
 mod names;
@@ -17,7 +19,11 @@ use tokio::task::AbortHandle;
 
 use crate::secret_store::Secret;
 
+pub use drafts::{
+    DraftError, DraftKey, DraftMessage, DraftRefusal, DraftStore, DraftUid, ImapDrafts, TrashUid,
+};
 pub use error::{Command, ImapError, ImapErrorKind, ServerCode};
+pub(crate) use names::{USUAL_TRASH, is_one_of, usual_leaf};
 pub use request::{FetchRequest, MailboxName, PartNumber, SearchCriteria, Section, Uid, UidSet};
 pub use response::{
     BodyPart, Capabilities, ExaminedMailbox, Fetched, FetchedMessage, ListedMailbox,
@@ -184,6 +190,9 @@ impl ImapSource {
             let responses = connection.run(command, &line).await;
             (connection, responses)
         });
+        // why: nothing is changed by a request of this source, and a caller that gave up would
+        // otherwise leave the connection open for as long as a command may take
+        let _abort = AbortOnDrop(task.abort_handle());
         let (connection, responses) = task
             .await
             .map_err(|_| ImapError::new(command, ImapErrorKind::Panic))?;

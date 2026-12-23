@@ -12,6 +12,7 @@
 
 mod account;
 mod date;
+mod draft;
 mod failure;
 mod mail;
 mod status;
@@ -26,17 +27,26 @@ use serde::{Deserialize, Serialize};
 
 pub use account::{AccountInfo, AccountKind, Folder, FolderRole, Password, SkipReason};
 pub use date::json_date;
+pub use draft::{DraftSaved, DraftStart, OldDraft};
 pub use failure::{Failure, FailureKind};
 pub use mail::{
-    BodyState, DEFAULT_RESULTS, File, FoundContent, FoundMessage, MAX_RESULTS, MessageContent,
-    Person, SCHEMA, SearchResults, ShownMessage, ThreadIds,
+    BodyState, DEFAULT_RESULTS, File, FoundContent, FoundMessage, MAX_AGENT_SEARCH_BYTES,
+    MAX_AGENT_SEARCH_WORDS, MAX_RESULTS, MessageContent, Person, SCHEMA, SearchResults,
+    ShownMessage, ThreadIds,
 };
 pub use status::{AccountState, AccountStatus, DaemonState, DaemonStatus};
 pub use sync::{Held, HoldReason, Progress, SyncLimit, SyncSummary};
 pub use text::{escape_json, fakes_output};
 
 /// Changes with every change of the messages that an older program would not understand.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+
+/// The failure of a request the daemon could not read, so nothing was done for it.
+pub const UNREADABLE_REQUEST: &str = "the request cannot be read";
+
+/// The failure of a connection of an agent beyond those agents may hold; nothing was done for it.
+pub const TOO_MANY_AGENTS: &str =
+    "too many calls of agents are open at once; try again when one of them has ended";
 
 const SOCKET_FILE: &str = "daemon.sock";
 
@@ -102,6 +112,25 @@ pub enum Request {
         id: i64,
     },
     Status,
+    /// Saves a new draft: answered by [`Response::Draft`]. Nothing is sent.
+    CreateDraft {
+        start: DraftStart,
+        /// `None` for nobody, or for whoever an answer goes to.
+        to: Option<Vec<Person>>,
+        cc: Vec<Person>,
+        bcc: Vec<Person>,
+        text: String,
+    },
+    /// Replaces a draft with a new version: answered by [`Response::Draft`]. `None` keeps what the
+    /// draft has. Nothing is sent.
+    UpdateDraft {
+        id: i64,
+        to: Option<Vec<Person>>,
+        cc: Option<Vec<Person>>,
+        bcc: Option<Vec<Person>>,
+        subject: Option<String>,
+        text: Option<String>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,4 +162,5 @@ pub enum Response {
     Message(Box<ShownMessage>),
     Thread(ThreadIds),
     Status(DaemonStatus),
+    Draft(DraftSaved),
 }

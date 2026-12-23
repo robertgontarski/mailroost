@@ -77,6 +77,13 @@ pub fn gmail(messages: impl IntoIterator<Item = Message>) -> Store {
     store
 }
 
+/// Gives the store the folders that changes of drafts need.
+pub fn with_drafts(mut store: Store) -> Store {
+    store.add_folder(Folder::new("Drafts").attribute("\\Drafts"));
+    store.add_folder(Folder::new("Trash").attribute("\\Trash"));
+    store
+}
+
 type Running = (oneshot::Sender<()>, JoinHandle<Result<(), ServeError>>);
 
 pub struct Daemon {
@@ -116,9 +123,13 @@ impl Daemon {
     }
 
     pub fn start(&mut self) {
+        self.start_with(Arc::clone(&self.secrets) as Arc<dyn SecretStore>);
+    }
+
+    pub fn start_with(&mut self, secrets: Arc<dyn SecretStore>) {
         let config = Config {
             data_dir: self.directory.path().to_owned(),
-            secrets: Arc::clone(&self.secrets) as Arc<dyn SecretStore>,
+            secrets,
             extra_roots: self.roots.clone(),
             limits: Limits::default(),
             timings: quiet(),

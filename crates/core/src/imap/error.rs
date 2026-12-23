@@ -12,6 +12,9 @@ pub enum Command {
     Search,
     Fetch,
     Idle,
+    Append,
+    Select,
+    Move,
     Logout,
 }
 
@@ -141,6 +144,9 @@ impl fmt::Display for ImapError {
             Command::Search => "searching a folder",
             Command::Fetch => "downloading messages",
             Command::Idle => "waiting for new mail",
+            Command::Append => "saving a draft",
+            Command::Select => "opening the drafts folder for a change",
+            Command::Move => "moving a draft to the trash",
             Command::Logout => "logging out",
         };
         write!(f, "{request} failed: ")?;

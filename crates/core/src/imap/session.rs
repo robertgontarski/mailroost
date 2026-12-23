@@ -6,10 +6,12 @@
 use std::future::{self, Future};
 use std::io;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_imap::imap_proto::{self, RequestId, Response};
 use async_imap::{Client, Session};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::client::TlsStream;
@@ -116,6 +118,22 @@ impl Connection {
         line: &str,
     ) -> Result<Vec<Untagged>, ImapError> {
         let result = timeout(self.command_timeout, self.exchange(command, line))
+            .await
+            .unwrap_or(Err(ImapErrorKind::Timeout));
+        result.map_err(|kind| self.failure(command, kind))
+    }
+
+    /// `run` for a command that ends in a literal. The announced length is that of `literal`,
+    /// which is sent only once the server asked for it; `sent` is set just before.
+    pub(super) async fn run_with_literal(
+        &mut self,
+        command: Command,
+        line: &str,
+        literal: &[u8],
+        sent: &AtomicBool,
+    ) -> Result<Vec<Untagged>, ImapError> {
+        let limit = self.command_timeout;
+        let result = timeout(limit, self.literal_exchange(command, line, literal, sent))
             .await
             .unwrap_or(Err(ImapErrorKind::Timeout));
         result.map_err(|kind| self.failure(command, kind))
@@ -291,6 +309,69 @@ impl Connection {
             .run_command(line)
             .await
             .map_err(|error| library_failure(&error))?;
+        self.completion(command, tag).await
+    }
+
+    async fn literal_exchange(
+        &mut self,
+        command: Command,
+        line: &str,
+        literal: &[u8],
+        sent: &AtomicBool,
+    ) -> Result<Vec<Untagged>, ImapErrorKind> {
+        let line = format!("{line} {{{}}}", literal.len());
+        let tag = self
+            .session
+            .run_command(&line)
+            .await
+            .map_err(|error| library_failure(&error))?;
+        loop {
+            let response = self
+                .session
+                .read_response()
+                .await
+                .map_err(|error| io_failure(&error))?
+                .ok_or(ImapErrorKind::Disconnected)?;
+            match response.parsed() {
+                Response::Continue(_) => break,
+                Response::Done {
+                    tag: answered,
+                    status,
+                    ..
+                } if *answered == tag => {
+                    return Err(match status {
+                        imap_proto::Status::No => ImapErrorKind::No,
+                        imap_proto::Status::Bad => ImapErrorKind::Bad,
+                        _ => ImapErrorKind::Protocol,
+                    });
+                }
+                Response::Done { .. } => return Err(ImapErrorKind::Protocol),
+                Response::Data {
+                    status: imap_proto::Status::Bye,
+                    ..
+                } => return Err(ImapErrorKind::Bye),
+                _ => {}
+            }
+        }
+        sent.store(true, Ordering::SeqCst);
+        // why: written past the library, which takes only text and appends its own line end
+        let stream = self.session.get_mut();
+        for part in [literal, b"\r\n"] {
+            stream
+                .write_all(part)
+                .await
+                .map_err(|error| io_failure(&error))?;
+        }
+        stream.flush().await.map_err(|error| io_failure(&error))?;
+        self.completion(command, tag).await
+    }
+
+    /// Reads up to the tagged answer to `tag`.
+    async fn completion(
+        &mut self,
+        command: Command,
+        tag: RequestId,
+    ) -> Result<Vec<Untagged>, ImapErrorKind> {
         let mut collected = Vec::new();
         loop {
             let response = self
@@ -303,13 +384,16 @@ impl Connection {
                 Response::Done {
                     tag: answered,
                     status,
-                    ..
+                    outcome,
                 } => {
                     if *answered != tag {
                         return Err(ImapErrorKind::Protocol);
                     }
                     return match status {
-                        imap_proto::Status::Ok => Ok(collected),
+                        imap_proto::Status::Ok => {
+                            collected.extend(response::placed(outcome.code.as_ref()));
+                            Ok(collected)
+                        }
                         imap_proto::Status::No => Err(ImapErrorKind::No),
                         imap_proto::Status::Bad => Err(ImapErrorKind::Bad),
                         _ => Err(ImapErrorKind::Protocol),

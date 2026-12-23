@@ -12,6 +12,7 @@ use rmcp::model::{CallToolResult, JsonObject};
 use serde::Serialize;
 
 use crate::arguments::Arguments;
+use crate::draft;
 use crate::page::{self, Entry, Pages, Position};
 use crate::result;
 use crate::tools::Tool;
@@ -33,15 +34,20 @@ pub(crate) async fn answer(socket: &Path, tool: Tool, arguments: JsonObject) -> 
             Tool::SearchMessages => search_messages(socket, &arguments).await,
             Tool::ReadMessage => read_message(socket, &arguments).await,
             Tool::ReadThread => read_thread(socket, &arguments).await,
+            Tool::CreateDraft => draft::create(socket, &arguments).await,
+            Tool::UpdateDraft => draft::update(socket, &arguments).await,
         },
-        Err(sentence) => Err(sentence),
+        Err(sentence) => Err(match tool {
+            Tool::CreateDraft | Tool::UpdateDraft => draft::not_asked(&sentence),
+            _ => sentence,
+        }),
     };
     result::tool_result(answer)
 }
 
 /// One connection for each call, so that neither the daemon's limit for a silent connection nor its
 /// restart between two calls can end the server.
-async fn connect(socket: &Path) -> Result<Client, String> {
+pub(crate) async fn connect(socket: &Path) -> Result<Client, String> {
     Client::connect(socket, Role::Agent).await.map_err(sentence)
 }
 
@@ -69,7 +75,7 @@ fn thread_read_sentence(error: ClientError) -> String {
     }
 }
 
-fn unexpected() -> String {
+pub(crate) fn unexpected() -> String {
     "the daemon gave an unexpected answer".to_owned()
 }
 

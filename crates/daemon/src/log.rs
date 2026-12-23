@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mailroost_core::db::accounts::AccountRowId;
+use mailroost_core::drafts::OldVersion;
 
 use crate::protocol::{FailureKind, json_date};
 use crate::server::ServeError;
@@ -38,6 +39,9 @@ pub(crate) enum Event<'a> {
     FullPassFailed(AccountRowId, FailureKind),
     QuickPassFailed(AccountRowId, FailureKind),
     PasswordRefused(AccountRowId),
+    DraftSaved(AccountRowId),
+    DraftReplaced(AccountRowId, OldVersion),
+    DraftFailed(AccountRowId, FailureKind),
     Panicked {
         file: &'a str,
         line: u32,
@@ -73,6 +77,19 @@ impl Event<'_> {
                 )
             }
             Self::PasswordRefused(account) => format!("account={} password refused", account.0),
+            Self::DraftSaved(account) => format!("account={} draft saved", account.0),
+            Self::DraftReplaced(account, old) => {
+                let old = match old {
+                    OldVersion::Moved => "moved",
+                    OldVersion::StillThere => "still_there",
+                    OldVersion::ChangedMeanwhile => "changed_meanwhile",
+                    OldVersion::Unknown => "unknown",
+                };
+                format!("account={} draft replaced old={old}", account.0)
+            }
+            Self::DraftFailed(account, kind) => {
+                format!("account={} draft failed code={}", account.0, code(*kind))
+            }
             // why: the full path of a source file can name the user who built the program
             Self::Panicked { file, line } => {
                 let file = Path::new(file).file_name().unwrap_or_default();

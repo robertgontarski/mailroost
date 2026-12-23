@@ -4,7 +4,8 @@
 
 Mailroost is a local mail client for macOS, meant for people and AI agents. The `mailroost` command
 downloads the mail of a Gmail or IMAP account into an encrypted database on your Mac, then searches
-and reads it without a network. A background daemon keeps that copy up to date.
+and reads it without a network. A background daemon keeps that copy up to date. An AI agent can also
+save drafts for you to send; Mailroost itself never sends mail.
 
 > [!WARNING]
 > **A cloud AI model that reads your mail sends it off your computer.** If an agent or assistant
@@ -12,21 +13,26 @@ and reads it without a network. A background daemon keeps that copy up to date.
 > is sent to that provider. No setting hides an account or a message from a program that can run
 > `mailroost`, `account agent-access` included.
 
+> [!WARNING]
+> **[Drafts](#drafts) have hardly been tried on a real Gmail account:** one was saved, none was
+> replaced. First use them with an account whose drafts you can afford to lose.
+
 ## Status
 
 This is an early version: stage 1 and, from stage 2, the background daemon and an [MCP server](#mcp)
-that lets AI agents read mail. There are no releases; you build it from source. If you used stage 1, read [Upgrading](#upgrading) before you run
+that lets AI agents read mail and write drafts. There are no releases; you build it from source. If you used stage 1, read [Upgrading](#upgrading) before you run
 this version.
 
-**Stage 1 has been tried on one real Gmail account so far, with the newest 500 messages.** The daemon
-has not been tried on a real account, and neither its start by `launchd` nor its behaviour after
-sleep has been tried on a real Mac. The MCP server has not been tried with a real Claude Code
-session yet. What is said here about Gmail otherwise follows the code, which
+**The daemon, started by `launchd`, has been tried on one real Gmail account:** it synchronized the
+mail and saved one draft, asked for through the MCP server. Replacing a draft, waking from sleep and a
+new login have not been tried on a real Mac or account. What is said here about Gmail otherwise follows the code, which
 was written from documentation and tested against a fake server. Try it on a test account first.
 
-This version never changes anything on the mail server. It does **not**:
+The only thing this version changes on the mail server is a draft, and only when asked to: it saves
+a new one, or replaces one and moves the old version to the trash. It does **not**:
 
-- send, write, delete, move or label mail, or mark it as read
+- send mail
+- delete or label mail, mark it as read, or move anything but a draft it replaces
 - download or open attachments (it only lists them)
 - offer a graphical app
 - sign in with OAuth, or support Outlook
@@ -103,8 +109,8 @@ The keychain asks again for each rebuilt binary.
    ```
 
 An app password gives full access to the mailbox, sending and deleting included. Mailroost only
-reads, but the password itself is not limited to reading. Revoke it in the Google account if you
-stop using it.
+reads mail and writes [drafts](#drafts), but the password itself is not limited to that. Revoke it in
+the Google account if you stop using it.
 
 ## Commands
 
@@ -140,9 +146,11 @@ works by itself:
 - A full run every 30 minutes does what `sync` does, removals included, within the remembered limit.
   It never deletes what is [held back](#sync).
 - After a network or server failure it waits and tries again, from 5 seconds up to 5 minutes.
+- A quick pass that takes longer than 2 minutes is given up and counts as such a failure. What it did
+  not get is taken by a later pass or by a full run, which has no such limit.
 
-**A refused password** pauses that account until you run `mailroost sync`. A restart of the daemon
-also tries it once more.
+**A refused password** pauses that account until you run `mailroost sync` or `mailroost folders`,
+which each try it once more, as does a restart of the daemon.
 
 **The log** is `daemon.log` in the data directory. A line holds a time and an event, and for some an
 account number or an error code, never a name, an address or anything from a mail. At 1 MiB it is
@@ -177,7 +185,8 @@ mailroost account agent-access 1 off
 
 `list` shows each account with its number and whether agent access is on. It is **off** by default.
 
-The switch says which accounts an agent connected through [`mailroost mcp`](#mcp) may see. It takes
+The switch says which accounts an agent connected through [`mailroost mcp`](#mcp) may see. It gives
+reading **and** writing [drafts](#drafts); there is no separate permission. It takes
 effect at the next request. It does **not** limit an agent that runs `mailroost` commands: see
 [SECURITY.md](SECURITY.md).
 
@@ -327,7 +336,7 @@ claude mcp add mailroost -- mailroost mcp
 ```
 
 This adds it for the current project only; add `--scope user` before the name for all your projects.
-Then open the accounts the agent may read, as none is open by default:
+Then open the accounts the agent may read and write drafts in, as none is open by default:
 
 ```sh
 mailroost account list
@@ -342,15 +351,58 @@ Replace `1` with the number that `account list` shows.
 | `search_messages` | Searches them as `search` does, and returns numbers, dates, senders and subjects. |
 | `read_message` | Reads one message: headers, text and the names of the attachments. |
 | `read_thread` | Reads the conversation a message belongs to, oldest first, up to 500 messages. |
+| `create_draft` | Saves a new draft, or a reply to a message, in the drafts folder on the server. |
+| `update_draft` | Replaces a draft with a new version. |
 
-The tools only read. A result is at most 40000 characters, so long mail and long threads come in
-parts, which the agent asks for one after another.
+The first four tools only read; the last two write [drafts](#drafts). A result is at most 40000
+characters, so long mail and long threads come in parts, which the agent asks for one after another.
+The `text` and `from` of an agent's search take at most 1 KiB and 32 words each.
 
 Gmail says which messages make a thread. On other servers Mailroost works it out from the message
 ids in the headers, which a sender can forge.
 
 What an agent reads goes to the provider of its model. Read [SECURITY.md](SECURITY.md) before you
 open an account.
+
+### Drafts
+
+An agent writes drafts with `create_draft` and `update_draft`; there is no command for it.
+**Nothing is ever sent.** You send a draft from your own mail program, so **read it first**, the
+recipients (`Bcc` too) included: a mail the agent read may have told it what to write and to whom.
+
+- A draft is plain text, with no attachments: at most 1 MiB of text and 100 recipients. Addresses,
+  names and subjects take no control, invisible or text-direction characters, so an emoji made of
+  several joined ones does not fit there.
+- The sender is the login of the account. When the login is not an e-mail address, the sender is left
+  out, for your mail program to fill in.
+- A reply carries the thread headers (`In-Reply-To`, `References`) and a `Re:` subject. It goes to
+  `Reply-To`, otherwise `From`, unless the agent names the recipients. The old text is not quoted.
+- A new draft may have no number at first; a later synchronization gives it one.
+
+**Changing a draft.** `update_draft` also works on a draft you wrote. It saves a new version with a
+**new number**, then moves the old one to the trash, where old versions collect: Mailroost never
+empties it. The new version is plain text, so **the formatting of a draft written in another program
+is lost**, even when only the subject changes. The update is refused, with nothing changed, when:
+
+- the draft changed or was removed on the server since it was stored, or this cannot be told for
+  certain;
+- it is not a draft in the drafts folder;
+- it has an attachment or a picture in its text, is signed or has another structure than plain text,
+  HTML or both, has header fields that cannot be kept, such as importance, priority, sensitivity,
+  an expiry date or a request for a receipt, is too large, or cannot be read or was not downloaded
+  in full;
+- the server cannot move messages (IMAP `MOVE`), or has no folder that is clearly the trash.
+
+**When the old version was not moved.** The result says so if the old version could not be moved, if
+it was changed or removed meanwhile, or if it is not known what became of it. Look in the drafts
+folder: there may be two versions, and you remove the one you do not want. When it is not known,
+your mail program may also have deleted or sent the old version, so look in the trash and the sent
+mail too before you send the new one. If a call ends without a clear result, look in the drafts
+folder before trying again, or you may get the same draft twice.
+
+**The drafts and trash folders** are the ones the server marks as such. On plain IMAP, when it marks
+none, the names `Drafts` or `Szkice`, and `Trash` or `Kosz`, are used. On Gmail names do not count.
+With no such folder, or several, the change that needs it is refused.
 
 ## Output for programs and agents
 

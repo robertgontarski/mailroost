@@ -11,13 +11,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use imap_proto::{AttributeValue, Response, Status};
 use mailroost_core::db::Database;
 use mailroost_core::db::accounts::{self, AccountKind, AccountRowId, NewAccount, SyncLimit};
 use mailroost_core::db::mailboxes;
 use mailroost_core::db::messages;
+use mailroost_core::drafts::{self, DraftChanges, OldVersion};
 use mailroost_core::imap::{
-    IdleOutcome, IdleTimings, ImapError, ImapSource, MailSource as _, MailboxName, ServerConfig,
+    DraftError, DraftStore as _, IdleOutcome, IdleTimings, ImapDrafts, ImapError, ImapSource,
+    MailSource as _, MailboxName, ServerConfig,
 };
+use mailroost_core::mime::compose::{Draft, DraftFields, ThreadHeaders};
 use mailroost_core::secret_store::{AccountId, InMemorySecretStore, Secret};
 use mailroost_core::sync::{SyncOptions, SyncSummary, sync_account};
 use mailroost_testkit::{CertificateKind, Identity};
@@ -403,6 +407,138 @@ fn dovecot_idle_announces_a_new_message() {
             .expect("IDLE");
 
         assert_eq!(outcome, IdleOutcome::Changed);
+        dovecot.container.rm().await.expect("remove the container");
+    });
+}
+
+/// The UID and the whole text of every message of a folder, seen by the connection of the test.
+async fn bytes_of(session: &mut Session, folder: &str) -> Vec<(u32, bool, String)> {
+    session.examine(folder).await.expect("examine");
+    let uids = session.uid_search("ALL").await.expect("search");
+    let mut found = Vec::new();
+    for uid in uids {
+        let tag = session
+            .run_command(format!("UID FETCH {uid} (FLAGS BODY.PEEK[])"))
+            .await
+            .expect("fetch");
+        let (mut draft, mut text) = (false, String::new());
+        loop {
+            let response = session
+                .read_response()
+                .await
+                .expect("read")
+                .expect("an answer");
+            match response.parsed() {
+                Response::Fetch(_, attributes) => {
+                    for attribute in attributes {
+                        match attribute {
+                            AttributeValue::Flags(flags) => {
+                                draft = flags.iter().any(|flag| flag == "\\Draft");
+                            }
+                            AttributeValue::BodySection {
+                                data: Some(data), ..
+                            } => text = String::from_utf8_lossy(data).into_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+                Response::Done {
+                    tag: done, status, ..
+                } if *done == tag => {
+                    assert_eq!(*status, Status::Ok);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        found.push((uid, draft, text));
+    }
+    found.sort();
+    found
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn dovecot_creates_and_replaces_a_draft_and_the_old_version_goes_to_the_trash() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let dovecot = Dovecot::start().await;
+        let mut setup = dovecot.connect().await.expect("connect");
+        for folder in ["Drafts", "Trash"] {
+            // why: the image may have the folder already
+            setup.create(folder).await.ok();
+        }
+        append(&mut setup, "INBOX", PLAIN).await;
+        let mut client = Client::new(&dovecot);
+        client.sync(&dovecot).await;
+        let mut config = ServerConfig::new("127.0.0.1", dovecot.port);
+        config.extra_roots = vec![dovecot.ca.clone()];
+        let password = Secret::new(dovecot.password.as_str());
+        let connect_drafts = async || -> Result<ImapDrafts, DraftError> {
+            let mut store = ImapDrafts::new(config.clone(), false);
+            store.login(USER, &password).await?;
+            Ok(store)
+        };
+        let connect_mail = async || -> Result<ImapSource, ImapError> {
+            let mut source = ImapSource::new(config.clone());
+            source.login(USER, &password).await?;
+            Ok(source)
+        };
+        let fields = DraftFields {
+            subject: "szkic ze źródłem".to_owned(),
+            text: "Pierwsza wersja: zażółć.".to_owned(),
+            ..DraftFields::default()
+        };
+        let draft = Draft::new(fields, ThreadHeaders::default()).expect("a draft");
+
+        let saved = drafts::create(
+            &mut client.database,
+            client.account,
+            connect_drafts,
+            connect_mail,
+            &draft,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("create: {error}"));
+
+        let number = saved.number.expect("a number");
+        let created = bytes_of(&mut setup, "Drafts").await;
+        assert_eq!(created.len(), 1);
+        assert!(created[0].1, "the draft flag");
+        assert!(created[0].2.contains(&saved.message_id));
+
+        let changes = DraftChanges {
+            text: Some("Druga wersja.".to_owned()),
+            ..DraftChanges::default()
+        };
+        let replaced = drafts::update(
+            &mut client.database,
+            number,
+            connect_drafts,
+            connect_mail,
+            &changes,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("update: {error}"));
+
+        assert_eq!(replaced.old, OldVersion::Moved);
+        let drafts = bytes_of(&mut setup, "Drafts").await;
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].1, "the draft flag");
+        assert!(drafts[0].2.contains(&replaced.new.message_id));
+        let trash = bytes_of(&mut setup, "Trash").await;
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].2, created[0].2);
+        assert!(replaced.new.number.is_some_and(|new| new != number));
+        assert!(
+            messages::read(client.database.connection(), number)
+                .expect("read")
+                .is_none()
+        );
+        assert!(read_on_the_server(&dovecot, "INBOX").await.is_empty());
         dovecot.container.rm().await.expect("remove the container");
     });
 }

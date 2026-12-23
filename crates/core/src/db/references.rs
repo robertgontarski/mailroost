@@ -36,7 +36,7 @@ pub(super) fn identifiers<'a>(
 // why: the stored value is a row of `<...>` groups, and the parser hands over a header without
 // brackets as one group. A group with any other word is a sentence, such as "Message from
 // joe@example.test of Tuesday", whose address would join unrelated mail
-fn split(value: Option<&str>) -> impl DoubleEndedIterator<Item = &str> {
+pub(crate) fn split(value: Option<&str>) -> impl DoubleEndedIterator<Item = &str> {
     value
         .unwrap_or_default()
         .split(['<', '>'])

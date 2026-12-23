@@ -10,6 +10,11 @@ use super::json_date;
 /// The number agents check before they read the rest.
 pub const SCHEMA: u32 = 1;
 
+/// Bytes, and words as the search index splits them, that `text` and `from` of a search by an agent
+/// may each hold.
+pub const MAX_AGENT_SEARCH_BYTES: usize = 1024;
+pub const MAX_AGENT_SEARCH_WORDS: u64 = 32;
+
 /// The most results a search can be asked for.
 pub const MAX_RESULTS: u32 = MaxResults::LARGEST;
 /// The results of a search that names no number.

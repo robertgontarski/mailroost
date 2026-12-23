@@ -1,10 +1,11 @@
-//! The MCP server of Mailroost. It reads mail for a model through the daemon, in the agent role, so
-//! the daemon alone decides which accounts it sees.
+//! The MCP server of Mailroost. It reads mail and writes drafts for a model through the daemon, in
+//! the agent role, so the daemon alone decides which accounts it sees. Nothing here sends mail.
 //!
 //! Standard output carries the protocol and nothing else, and there is no logger.
 
 mod arguments;
 mod call;
+mod draft;
 mod page;
 mod result;
 mod tools;

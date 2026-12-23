@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::time;
 
 pub const USER: &str = "user@example.test";
@@ -61,11 +61,16 @@ pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// A server that is checked at the end for commands that could change it.
-pub struct Server(pub FakeServer);
+pub struct Server(pub FakeServer, bool);
 
 impl Server {
     pub fn start(store: Store) -> Self {
-        Self(FakeServer::start(store))
+        Self(FakeServer::start(store), false)
+    }
+
+    /// One whose drafts folder may be changed, and nothing else.
+    pub fn start_for_drafts(store: Store) -> Self {
+        Self(FakeServer::start(store), true)
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -109,9 +114,29 @@ impl Drop for Server {
                 .iter()
                 .any(|verb| line == *verb || line.starts_with(&format!("{verb} ")));
             let marks_read = line.starts_with("UID FETCH") && line.contains("BODY[");
-            assert!(verb_known && !marks_read, "sent to the server: {line}");
+            assert!(
+                verb_known && !marks_read || self.1 && changes_a_draft(&line),
+                "sent to the server: {line}"
+            );
         }
     }
+}
+
+fn changes_a_draft(line: &str) -> bool {
+    line == "APPEND \"Drafts\" <content>"
+        || line == "SELECT \"Drafts\""
+        || line
+            .strip_prefix("UID MOVE ")
+            .and_then(|moved| moved.strip_suffix(" \"Trash\""))
+            .is_some_and(|uid| uid.parse::<u32>().is_ok())
+}
+
+/// [`store_with`] a drafts folder and a trash.
+pub fn drafts_store(subjects: &[&str]) -> Store {
+    let mut store = store_with(subjects);
+    store.add_folder(Folder::new("Drafts").attribute("\\Drafts"));
+    store.add_folder(Folder::new("Trash").attribute("\\Trash"));
+    store
 }
 
 pub fn store_with(subjects: &[&str]) -> Store {
@@ -130,6 +155,8 @@ pub struct Daemon {
     running: Option<Running>,
     pub directory: TempDir,
     pub secrets: Arc<InMemorySecretStore>,
+    /// Taken at the next start.
+    pub limits: Limits,
     roots: Vec<Vec<u8>>,
 }
 
@@ -140,6 +167,7 @@ impl Daemon {
             running: None,
             directory: TempDir::new().expect("a temporary directory"),
             secrets: Arc::default(),
+            limits: Limits::default(),
             roots: servers.iter().map(|server| server.ca_der()).collect(),
         }
     }
@@ -155,7 +183,7 @@ impl Daemon {
             data_dir: self.directory.path().to_owned(),
             secrets,
             extra_roots: self.roots.clone(),
-            limits: Limits::default(),
+            limits: self.limits,
             timings,
         }
     }
@@ -357,7 +385,14 @@ impl Session {
 
 struct Gate {
     closed: AtomicBool,
+    /// Holds the connections that were accepted before as well.
+    all: AtomicBool,
     permits: Semaphore,
+    /// The pieces that had to wait for the test, so far.
+    arrived: AtomicUsize,
+    /// Connections that have not ended yet.
+    live: AtomicUsize,
+    cut: Notify,
 }
 
 /// Passes connections on to a server. One accepted while the gate is closed sends each further
@@ -376,7 +411,11 @@ impl Proxy {
         let port = listener.local_addr().expect("an address").port();
         let gate = Arc::new(Gate {
             closed: AtomicBool::new(false),
+            all: AtomicBool::new(false),
             permits: Semaphore::new(0),
+            arrived: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            cut: Notify::new(),
         });
         let (stop, stopped) = oneshot::channel();
         let shared = Arc::clone(&gate);
@@ -386,7 +425,12 @@ impl Proxy {
                 let listener = TcpListener::from_std(listener).expect("a listener");
                 while let Ok((client, _)) = listener.accept().await {
                     let gated = shared.closed.load(Ordering::SeqCst);
-                    tokio::spawn(forward(client, target, gated, Arc::clone(&shared)));
+                    let gate = Arc::clone(&shared);
+                    gate.live.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        forward(client, target, gated, Arc::clone(&gate)).await;
+                        gate.live.fetch_sub(1, Ordering::SeqCst);
+                    });
                 }
             });
             runtime.block_on(stopped).ok();
@@ -402,6 +446,12 @@ impl Proxy {
         self.gate.closed.store(true, Ordering::SeqCst);
     }
 
+    /// Holds every connection, also those that are open already.
+    pub fn close_all(&self) {
+        self.gate.all.store(true, Ordering::SeqCst);
+        self.close();
+    }
+
     /// Lets one more piece through.
     pub fn step(&self) {
         if self.gate.permits.available_permits() == 0 {
@@ -409,8 +459,40 @@ impl Proxy {
         }
     }
 
+    /// The connections that are open now.
+    pub fn live(&self) -> usize {
+        self.gate.live.load(Ordering::SeqCst)
+    }
+
+    /// Drops every connection that is open now.
+    pub fn cut(&self) {
+        self.gate.cut.notify_waiters();
+    }
+
+    /// Closes the gate and holds the login that `cause` brings about: the two pieces of the TLS
+    /// handshake go through, what follows them, the `LOGIN`, waits for [`Self::open`].
+    pub fn hold_login(&self, cause: impl FnOnce()) {
+        let before = self.gate.arrived.load(Ordering::SeqCst);
+        self.close();
+        cause();
+        for piece in 1..=3 {
+            eventually("a piece of the login is held", || {
+                self.gate.arrived.load(Ordering::SeqCst) >= before + piece
+            });
+            if piece < 3 {
+                self.gate.permits.add_permits(1);
+            }
+        }
+    }
+
+    /// Connections accepted from now on pass freely; the held ones stay held.
+    pub fn pass_new(&self) {
+        self.gate.closed.store(false, Ordering::SeqCst);
+    }
+
     pub fn open(&self) {
         self.gate.closed.store(false, Ordering::SeqCst);
+        self.gate.all.store(false, Ordering::SeqCst);
         self.gate.permits.add_permits(1_000_000);
     }
 }
@@ -433,7 +515,8 @@ async fn forward(client: TcpStream, target: u16, gated: bool, gate: Arc<Gate>) {
     let upward = async {
         let mut buffer = vec![0; 64 * 1024];
         while let Ok(read @ 1..) = from_client.read(&mut buffer).await {
-            if gated {
+            if gated || gate.all.load(Ordering::SeqCst) {
+                gate.arrived.fetch_add(1, Ordering::SeqCst);
                 let Ok(permit) = gate.permits.acquire().await else {
                     break;
                 };
@@ -446,8 +529,27 @@ async fn forward(client: TcpStream, target: u16, gated: bool, gate: Arc<Gate>) {
     };
     tokio::select! {
         () = upward => {}
+        () = gate.cut.notified() => {}
         _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
     }
+}
+
+/// Lets the held connections go on, one piece at a time, until a full run of the account has
+/// logged in and is held.
+// why: a quick pass that the watching connection asked for may have the worker first, and it
+// would wait in the proxy until its connection timed out. The watching connection has to be in
+// `IDLE` already, so that the login seen here is not its own.
+pub fn hold_a_run(daemon: &Daemon, server: &Server, proxy: &Proxy, account: i64) {
+    let mut logins = None;
+    eventually("a full run is held", || {
+        if !daemon.synchronizing(account) {
+            logins = None;
+        } else if server.count("LOGIN") > *logins.get_or_insert_with(|| server.count("LOGIN")) {
+            return true;
+        }
+        proxy.step();
+        false
+    });
 }
 
 pub fn distinct(values: &[String]) -> usize {

@@ -109,7 +109,7 @@ Don't:
 - Open a TCP port; the daemon listens on a Unix socket only.
 - Put CR, LF or NUL from a mail into a header; `mail-builder` writes message ids unchanged.
 - Treat anything but the server's final tagged `OK` as success, or advance sync progress after an interrupted reply.
-- Create or open an unencrypted database, or create a new one when the file exists but its key is missing.
+- Create or open an unencrypted database, or create a new one when the file exists but its key is missing. One exception: `db/words.rs` counts the words of an agent's search in an empty in-memory SQLite database; it never holds mail and never touches the disk.
 - Write passwords or the database key to a file, a command-line argument, a log or an error message. Mail content never goes to logs or errors.
 - Add a switch that disables certificate verification.
 - Pass user text straight into FTS5 `MATCH`; quote the words and bind them.

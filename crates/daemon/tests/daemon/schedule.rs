@@ -7,11 +7,13 @@ use std::time::Duration;
 use mailroost_core::secret_store::{
     InMemorySecretStore, Secret, SecretError, SecretKey, SecretStore,
 };
-use mailroost_daemon::protocol::{AccountState, DaemonState, HoldReason, Response, Role};
+use mailroost_daemon::protocol::{AccountState, DaemonState, HoldReason, Request, Response, Role};
 use mailroost_daemon::server::Timings;
 use mailroost_testkit::{Action, Fault, Folder, Message};
 
-use crate::rig::{Daemon, Proxy, Server, distinct, eventually, quiet, store_with, sync_request};
+use crate::rig::{
+    Daemon, Proxy, Server, distinct, eventually, hold_a_run, quiet, store_with, sync_request,
+};
 
 fn periodic_full_runs() -> Timings {
     Timings {
@@ -165,8 +167,9 @@ fn a_refused_password_stops_the_account_until_a_sync_by_hand() {
     let account = daemon.add(&refusing).number();
     daemon.add(&working);
     daemon.sync();
-    let logins = refusing.count("LOGIN");
     refusing.inject(Fault::new("LOGIN", Action::No(Some("AUTHENTICATIONFAILED"))).always());
+    // why: counted after the fault, so that no login that worked is among those that follow
+    let logins = refusing.count("LOGIN");
 
     eventually("the password is refused", || {
         daemon.account_status(account).state == AccountState::PasswordRefused
@@ -177,14 +180,76 @@ fn a_refused_password_stops_the_account_until_a_sync_by_hand() {
         working.count("LIST") >= runs + 5
     });
 
-    // why: the watching connection and a pass can each be refused once before both hear of it
-    assert!(refused_at - logins <= 2, "{}", refused_at - logins);
+    assert!(refused_at - logins <= 1, "{}", refused_at - logins);
     assert_eq!(refusing.count("LOGIN"), refused_at);
 
     refusing.clear_faults();
     daemon.sync();
 
     assert!(daemon.account_status(account).state != AccountState::PasswordRefused);
+}
+
+fn refuse_logins(server: &Server) -> usize {
+    server.inject(Fault::new("LOGIN", Action::No(Some("AUTHENTICATIONFAILED"))).always());
+    // why: counted after the fault, so that no login that worked is among those that follow
+    server.count("LOGIN")
+}
+
+#[test]
+fn a_refused_password_is_sent_once_when_the_watching_connection_and_a_sync_both_log_in() {
+    let server = Server::start(store_with(&["first"]));
+    let proxy = Proxy::start(&server);
+    // why: one quick pass for the first wait in IDLE and no other, so that who logs in is known
+    let timings = Timings {
+        quick_gap: Duration::from_secs(60 * 60),
+        ..quiet()
+    };
+    let daemon = Daemon::started(&[&server], timings);
+    let account = daemon.add_on(proxy.port).number();
+    daemon.sync();
+    // why: the logouts are those of the check of the new account, the sync and the quick pass
+    eventually("the watching connection alone is left", || {
+        server.idling() == 1 && server.count("LOGOUT") == 3
+    });
+    let logins = refuse_logins(&server);
+    proxy.hold_login(|| proxy.cut());
+
+    let mut by_hand = daemon.connect(Role::User);
+    by_hand.send(&sync_request());
+    eventually("the sync is about to log in", || {
+        daemon.synchronizing(account)
+    });
+    proxy.open();
+    by_hand.until_done();
+
+    assert!(daemon.account_status(account).state == AccountState::PasswordRefused);
+    assert_eq!(server.count("LOGIN"), logins + 1);
+}
+
+#[test]
+fn a_client_that_leaves_while_its_login_waits_does_not_let_the_password_be_sent_again() {
+    let server = Server::start(store_with(&["first"]));
+    let proxy = Proxy::start(&server);
+    let daemon = Daemon::started(&[&server], quiet());
+    let account = daemon.add_on(proxy.port).number();
+    let logins = refuse_logins(&server);
+    let mut leaving = daemon.connect(Role::User);
+    proxy.hold_login(|| leaving.send(&sync_request()));
+
+    drop(leaving);
+    eventually("the run of the client that left is dropped", || {
+        !daemon.synchronizing(account)
+    });
+    let mut next = daemon.connect(Role::User);
+    next.send(&sync_request());
+    eventually("the next sync is about to log in", || {
+        daemon.synchronizing(account)
+    });
+    proxy.open();
+    next.until_done();
+
+    assert!(daemon.account_status(account).state == AccountState::PasswordRefused);
+    assert_eq!(server.count("LOGIN"), logins + 1);
 }
 
 #[test]
@@ -206,8 +271,8 @@ fn a_passing_refusal_of_the_login_is_tried_again_and_any_other_is_not() {
     for code in [None, Some("CONTACTADMIN"), Some("X-UNKNOWN")] {
         refusing.clear_faults();
         daemon.sync();
-        let logins = refusing.count("LOGIN");
         refusing.inject(Fault::new("LOGIN", Action::No(code)).always());
+        let logins = refusing.count("LOGIN");
 
         eventually("the password is refused", || {
             daemon.account_status(account).state == AccountState::PasswordRefused
@@ -219,7 +284,7 @@ fn a_passing_refusal_of_the_login_is_tried_again_and_any_other_is_not() {
         });
 
         assert!(
-            refused_at - logins <= 2,
+            refused_at - logins <= 1,
             "{code:?}: {}",
             refused_at - logins
         );
@@ -234,10 +299,9 @@ fn a_sync_by_hand_during_a_run_in_the_background_waits_and_ends_as_usual() {
     let daemon = Daemon::started(&[&server], periodic_full_runs());
     let account = daemon.add_on(proxy.port).number();
     daemon.sync();
-    proxy.close();
-    eventually("a run in the background is held", || {
-        daemon.synchronizing(account)
-    });
+    eventually("the daemon waits in IDLE", || server.idling() == 1);
+    proxy.close_all();
+    hold_a_run(&daemon, &server, &proxy, account);
 
     let mut by_hand = daemon.connect(Role::User);
     by_hand.send(&sync_request());
@@ -463,4 +527,149 @@ fn a_dialog_about_one_password_holds_up_no_other_account() {
         .any(|response| matches!(response, Response::AccountFailed { .. }));
     assert!(finished == 2 && !failed, "{finished} {failed}");
     assert_eq!(dialog.asked(), 1);
+}
+
+/// Counts how often the password of an account was read.
+#[derive(Default)]
+struct Counted {
+    inner: Arc<InMemorySecretStore>,
+    passwords: AtomicUsize,
+}
+
+impl SecretStore for Counted {
+    fn get(&self, key: &SecretKey) -> Result<Secret, SecretError> {
+        if matches!(key, SecretKey::ImapPassword(_)) {
+            self.passwords.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        self.inner.set(key, secret)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn folders_on_a_paused_account_logs_in_once_also_beside_the_watching_connection() {
+    let server = Server::start(store_with(&["first"]));
+    let proxy = Proxy::start(&server);
+    let mut daemon = Daemon::new(&[&server]);
+    let counted = Arc::new(Counted {
+        inner: Arc::clone(&daemon.secrets),
+        ..Counted::default()
+    });
+    daemon.start_with(Arc::clone(&counted) as Arc<dyn SecretStore>, quiet());
+    let account = daemon.add_on(proxy.port).number();
+    daemon.sync();
+    eventually("the daemon waits in IDLE", || server.idling() == 1);
+    refuse_logins(&server);
+    let mut by_hand = daemon.connect(Role::User);
+    by_hand.send(&sync_request());
+    by_hand.until_done();
+    assert!(daemon.account_status(account).state == AccountState::PasswordRefused);
+    eventually("the watching connection is closed", || server.idling() == 0);
+    let logins = server.count("LOGIN");
+    let read = counted.passwords.load(Ordering::SeqCst);
+    let mut folders = daemon.connect(Role::User);
+
+    proxy.hold_login(|| folders.send(&Request::Folders));
+    // why: the request reads the password, and so does the watching connection it brings back,
+    // which then wants to log in while the first login has no answer
+    eventually("the watching connection is about to log in", || {
+        counted.passwords.load(Ordering::SeqCst) >= read + 2
+    });
+    proxy.open();
+    let responses = folders.until_done();
+    // why: a second login would still be on its way when the request is answered
+    eventually("every connection has ended", || proxy.live() == 0);
+
+    assert!(matches!(
+        responses.as_slice(),
+        [Response::AccountFailed { .. }]
+    ));
+    assert!(daemon.account_status(account).state == AccountState::PasswordRefused);
+    assert_eq!(server.count("LOGIN"), logins + 1);
+}
+
+#[test]
+fn a_quick_pass_over_its_time_limit_is_retried_and_its_mail_arrives_later_once() {
+    let slow = Server::start(store_with(&["first"]));
+    let other = Server::start(store_with(&["other"]));
+    let timings = Timings {
+        quick_limit: Duration::from_secs(2),
+        ..quiet()
+    };
+    let daemon = Daemon::started(&[&slow, &other], timings);
+    let account = daemon.add(&slow).number();
+    daemon.add(&other);
+    daemon.sync();
+    eventually("the daemon waits in IDLE for both", || {
+        slow.idling() == 1 && other.idling() == 1
+    });
+    let download = || {
+        slow.lines()
+            .iter()
+            .filter(|line| line.starts_with("UID FETCH") && line.contains("BODYSTRUCTURE"))
+            .count()
+    };
+    let downloads = download();
+    slow.inject(
+        Fault::new("UID FETCH", Action::Silence)
+            .containing("BODYSTRUCTURE")
+            .always(),
+    );
+
+    arrive(&slow, "late");
+    eventually("the slow pass counts as a failure", || {
+        matches!(
+            daemon.account_status(account).state,
+            AccountState::Retrying(failure) if failure.message.contains("too slowly")
+        )
+    });
+    arrive(&other, "meanwhile");
+    eventually("the other account gets its new mail", || {
+        daemon.holds("meanwhile")
+    });
+    eventually("the pass is tried again", || download() >= downloads + 2);
+    arrive(&slow, "later");
+    assert!(!daemon.holds("late"));
+    slow.clear_faults();
+
+    eventually("both mails arrive", || {
+        daemon.holds("late") && daemon.holds("later")
+    });
+    let all = ["first", "late", "later", "meanwhile", "other"];
+    assert_eq!(daemon.subjects(), all);
+    daemon.sync();
+    assert_eq!(daemon.subjects(), all);
+}
+
+#[test]
+fn a_quick_pass_cut_at_its_limit_asks_for_a_full_run_that_brings_the_mail() {
+    let server = Server::start(store_with(&["first"]));
+    // why: no other quick pass follows within the test, so only a full run can bring the mail
+    let timings = Timings {
+        quick_limit: Duration::from_secs(1),
+        full_gap: Duration::from_millis(100),
+        retry_first: Duration::from_secs(600),
+        retry_longest: Duration::from_secs(600),
+        ..quiet()
+    };
+    let daemon = Daemon::started(&[&server], timings);
+    daemon.add(&server);
+    daemon.sync();
+    // why: the logouts are those of the check of the new account, the sync and the quick pass
+    eventually("the watching connection alone is left", || {
+        server.idling() == 1 && server.count("LOGOUT") == 3
+    });
+    server.inject(Fault::new("UID FETCH", Action::Silence).containing("BODYSTRUCTURE"));
+
+    arrive(&server, "late");
+
+    eventually("the full run brings the mail", || daemon.holds("late"));
+    assert!(daemon.log().contains("quick pass failed"));
 }

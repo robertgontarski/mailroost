@@ -16,7 +16,7 @@ fn mail(subject: &str, identifying_headers: &str) -> Message {
 }
 
 #[test]
-fn the_server_offers_exactly_the_reading_tools_and_refuses_any_other_name() {
+fn the_server_offers_exactly_these_six_tools_and_refuses_any_other_name() {
     let daemon = Daemon::new(&[]);
     let mut mcp = Mcp::connect(&daemon);
 
@@ -36,16 +36,16 @@ fn the_server_offers_exactly_the_reading_tools_and_refuses_any_other_name() {
             "list_accounts",
             "search_messages",
             "read_message",
-            "read_thread"
+            "read_thread",
+            "create_draft",
+            "update_draft"
         ]
     );
-    for tool in tools {
-        assert_eq!(
-            tool["annotations"]["readOnlyHint"], true,
-            "{}",
-            tool["name"]
-        );
-    }
+    let read_only: Vec<bool> = tools
+        .iter()
+        .map(|tool| tool["annotations"]["readOnlyHint"] == true)
+        .collect();
+    assert_eq!(read_only, [true, true, true, true, false, false]);
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
     mcp.close();
 }

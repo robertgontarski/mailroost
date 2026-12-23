@@ -9,7 +9,7 @@ use mailroost_core::db::Database;
 use mailroost_core::db::accounts::{self, Account};
 use mailroost_core::imap::{ImapError, ImapSource, MailSource as _, ServerConfig};
 use mailroost_core::secret_store::{Secret, SecretStore};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tokio::task;
 
 use crate::keys::Keys;
@@ -30,6 +30,8 @@ pub(crate) struct State {
     pub(crate) log: Log,
     extra_roots: Vec<Vec<u8>>,
     database: watch::Sender<DatabaseState>,
+    // why: a search of an agent must not hold up what the user asks
+    agent_database: OnceCell<Arc<Mutex<Database>>>,
 }
 
 impl State {
@@ -45,6 +47,7 @@ impl State {
             keys: Arc::new(Keys::new(secrets)),
             extra_roots,
             database: watch::Sender::new(DatabaseState::Opening),
+            agent_database: OnceCell::new(),
         });
         state.open();
         state
@@ -113,12 +116,41 @@ impl State {
         }
     }
 
-    /// Runs `work` on the connection that answers requests.
+    // why: opened after the first one, which created the database and got its key
+    async fn agent_database(self: &Arc<Self>) -> Result<Arc<Mutex<Database>>, Failure> {
+        let open = || async {
+            let state = Arc::clone(self);
+            task::spawn_blocking(move || state.open_connection())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Failure::new(
+                        FailureKind::Database,
+                        "opening the database failed",
+                    ))
+                })
+                .map(|database| Arc::new(Mutex::new(database)))
+        };
+        self.agent_database.get_or_try_init(open).await.cloned()
+    }
+
+    /// Runs `work` on the connection that answers the requests of the user.
     pub(crate) async fn query<T: Send + 'static>(
         self: &Arc<Self>,
         work: impl FnOnce(&mut Database) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
-        let database = self.database().await?;
+        self.query_as(Role::User, work).await
+    }
+
+    /// Runs `work` on the connection that answers the requests of `role`.
+    pub(crate) async fn query_as<T: Send + 'static>(
+        self: &Arc<Self>,
+        role: Role,
+        work: impl FnOnce(&mut Database) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let mut database = self.database().await?;
+        if role == Role::Agent {
+            database = self.agent_database().await?;
+        }
         let done = task::spawn_blocking(move || {
             work(&mut database.lock().unwrap_or_else(PoisonError::into_inner))
         })
@@ -132,7 +164,7 @@ impl State {
     }
 
     pub(crate) async fn accounts(self: &Arc<Self>, role: Role) -> Result<Vec<Account>, Failure> {
-        self.query(move |database| visible_accounts(database, role))
+        self.query_as(role, move |database| visible_accounts(database, role))
             .await
     }
 
@@ -184,4 +216,68 @@ pub(crate) fn require_accounts(accounts: &[Account]) -> Result<(), Failure> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use mailroost_core::db::accounts::{AccountKind, NewAccount, SyncLimit};
+    use mailroost_core::secret_store::{AccountId, InMemorySecretStore};
+    use tempfile::TempDir;
+    use tokio::sync::oneshot;
+    use tokio::time;
+
+    use super::*;
+    use crate::account::set_agent_access;
+
+    #[tokio::test]
+    async fn access_of_agents_is_taken_away_while_a_query_of_an_agent_holds_its_connection() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let state = State::new(directory.path().to_owned(), secrets, Vec::new());
+        let account = NewAccount {
+            uuid: AccountId::random().expect("a random id"),
+            kind: AccountKind::Imap,
+            host: "localhost".to_owned(),
+            port: NonZeroU16::new(993).expect("a port"),
+            login: "user@example.test".to_owned(),
+            limit: SyncLimit::Full,
+        };
+        let added = state
+            .query(move |database| Ok(accounts::insert(database.connection(), &account)?))
+            .await;
+        let Ok(id) = added else {
+            panic!("the account was not added");
+        };
+        assert!(set_agent_access(&state, id.0, true).await.is_ok());
+        let (entered, holding) = oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let agent = Arc::clone(&state);
+        let agent_query = tokio::spawn(async move {
+            agent
+                .query_as(Role::Agent, move |_| {
+                    let _ = entered.send(());
+                    // why: a test that fails drops the sender, which ends the wait too
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .await
+        });
+        holding.await.expect("the query of the agent runs");
+
+        let changed = time::timeout(
+            Duration::from_secs(30),
+            set_agent_access(&state, id.0, false),
+        )
+        .await
+        .expect("the user waited for the query of the agent");
+
+        assert!(changed.is_ok_and(|account| !account.agent_access));
+        assert!(!agent_query.is_finished());
+        release.send(()).expect("the query is still waiting");
+        assert!(agent_query.await.is_ok_and(|done| done.is_ok()));
+    }
 }

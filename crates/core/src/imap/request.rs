@@ -1,5 +1,5 @@
-//! What a caller can ask for. Commands are built here and nowhere else, so none of them can change
-//! anything on the server: a folder is only examined and content is only peeked.
+//! What a caller can ask to read. None of it changes anything on the server: a folder is only
+//! examined and content is only peeked. The commands that change something are in `drafts`.
 
 use std::fmt::{self, Write as _};
 use std::num::{NonZeroU32, NonZeroU64};

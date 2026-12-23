@@ -2,7 +2,9 @@
 //! client that the command line and the MCP server talk to it with.
 
 mod account;
+mod bounded;
 pub mod client;
+mod draft;
 mod due;
 mod keys;
 mod log;

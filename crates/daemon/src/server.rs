@@ -24,7 +24,9 @@ use tokio::time;
 pub use crate::due::Timings;
 use crate::log::{Event, Log};
 use crate::protocol::wire::{self, LineReader, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, WireError};
-use crate::protocol::{Failure, FailureKind, Request, Response, Role};
+use crate::protocol::{
+    Failure, FailureKind, Request, Response, Role, TOO_MANY_AGENTS, UNREADABLE_REQUEST,
+};
 use crate::request;
 use crate::schedule::Schedule;
 use crate::socket::Socket;
@@ -54,6 +56,8 @@ pub struct Config {
 pub struct Limits {
     /// A connection above this number is closed at once.
     pub connections: usize,
+    /// Of those, how many an agent cannot take, so that agents cannot lock the user out.
+    pub user_connections: usize,
     /// For the line with the version and the role.
     pub hello: Duration,
     /// For the whole line of the next request.
@@ -66,6 +70,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             connections: 32,
+            user_connections: 8,
             hello: Duration::from_secs(10),
             request: Duration::from_secs(300),
             response: Duration::from_secs(30),
@@ -187,6 +192,8 @@ async fn serve_on(socket: Socket, config: Config, stop: impl Future<Output = ()>
 
     let limits = config.limits;
     let free = Arc::new(Semaphore::new(limits.connections));
+    let for_agents = limits.connections.saturating_sub(limits.user_connections);
+    let free_for_agents = Arc::new(Semaphore::new(for_agents));
     let mut connections = JoinSet::new();
     tokio::pin!(stop);
     loop {
@@ -207,10 +214,11 @@ async fn serve_on(socket: Socket, config: Config, stop: impl Future<Output = ()>
                 };
                 let state = Arc::clone(&state);
                 let schedule = schedule.clone();
+                let agents = Arc::clone(&free_for_agents);
                 connections.spawn(async move {
                     let _slot = slot;
                     // why: whatever ends a connection concerns only its client, which sees it closed
-                    let _ = connection(stream, &state, &schedule, limits).await;
+                    let _ = connection(stream, &state, &schedule, limits, &agents).await;
                 });
             }
         }
@@ -229,6 +237,7 @@ async fn connection(
     state: &Arc<State>,
     schedule: &Schedule,
     limits: Limits,
+    agents: &Semaphore,
 ) -> Result<(), WireError> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = LineReader::new(reader, MAX_REQUEST_BYTES);
@@ -236,6 +245,21 @@ async fn connection(
         return Ok(());
     };
     let role: Role = role?;
+    let _agent = match role {
+        Role::User => None,
+        Role::Agent => match agents.try_acquire() {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                // why: a client sends its request before it reads an answer
+                let request = reader.read::<IgnoredAny>();
+                if let Ok(Ok(Some(_))) = time::timeout(limits.hello, request).await {
+                    let failure = Failure::new(FailureKind::Other, TOO_MANY_AGENTS);
+                    send(&mut writer, &Response::Failed(failure), limits).await?;
+                }
+                return Ok(());
+            }
+        },
+    };
     loop {
         let Ok(request) = time::timeout(limits.request, reader.read::<Request>()).await else {
             return Ok(());
@@ -244,7 +268,7 @@ async fn connection(
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
             Err(error @ (WireError::Malformed | WireError::TooLong)) => {
-                let failure = Failure::new(FailureKind::Usage, "the request cannot be read");
+                let failure = Failure::new(FailureKind::Usage, UNREADABLE_REQUEST);
                 send(&mut writer, &Response::Failed(failure), limits).await?;
                 return Err(error);
             }

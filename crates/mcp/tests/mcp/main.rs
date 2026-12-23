@@ -4,5 +4,6 @@
 mod access;
 mod content;
 mod daemon;
+mod drafts;
 mod fragments;
 mod rig;

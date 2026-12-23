@@ -283,6 +283,58 @@ pub fn add_location(
     Ok(())
 }
 
+/// The newest message of the account whose `Message-ID` header is exactly `<id>`.
+pub fn find_by_message_id(
+    connection: &Connection,
+    account: AccountRowId,
+    message_id: &str,
+) -> Result<Option<MessageId>, DbError> {
+    let bare = message_id.trim_start_matches('<').trim_end_matches('>');
+    // why: the references are the only index over identifiers
+    let id = connection
+        .prepare_cached(
+            "SELECT m.id
+               FROM message_reference AS r
+               JOIN message AS m ON m.id = r.message_id
+              WHERE r.account_id = ?1 AND r.identifier = ?2 AND m.message_id = ?3
+              ORDER BY m.id DESC
+              LIMIT 1",
+        )?
+        .query_row(params![account, bare, message_id], |row| row.get(0))
+        .optional()?;
+    Ok(id)
+}
+
+/// Every position the message is stored at, with its flags there.
+pub fn positions_of(
+    connection: &Connection,
+    id: MessageId,
+) -> Result<Vec<(MailboxUid, Flags)>, DbError> {
+    let positions = connection
+        .prepare_cached(
+            "SELECT mailbox_id, uidvalidity, uid, seen, answered, flagged, draft, deleted
+               FROM message_location
+              WHERE message_id = ?1",
+        )?
+        .query_map([id], |row| {
+            let position = MailboxUid {
+                mailbox: row.get(0)?,
+                uidvalidity: row.get(1)?,
+                uid: row.get(2)?,
+            };
+            let flags = Flags {
+                seen: row.get(3)?,
+                answered: row.get(4)?,
+                flagged: row.get(5)?,
+                draft: row.get(6)?,
+                deleted: row.get(7)?,
+            };
+            Ok((position, flags))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(positions)
+}
+
 /// The message stored at this position, if any.
 pub fn find_by_location(
     connection: &Connection,

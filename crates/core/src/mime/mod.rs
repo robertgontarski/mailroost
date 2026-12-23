@@ -3,6 +3,7 @@
 
 mod body;
 mod charset;
+pub mod compose;
 mod fields;
 mod header;
 mod html;
@@ -10,6 +11,7 @@ mod raw;
 
 pub use body::{Body, BodyPlan, PartData, PlannedPart};
 pub use header::{HEADER_FIELDS, Header, parse_header};
+pub(crate) use raw::parse_whole_message;
 pub use raw::{RawMessage, parse_raw_message};
 
 /// Encoded bytes of one text part that are decoded; a larger one is cut. Mail services accept

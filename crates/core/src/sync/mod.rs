@@ -26,7 +26,7 @@
 mod download;
 mod error;
 mod folders;
-mod lock;
+pub(crate) mod lock;
 mod message;
 mod plan;
 mod quick;
@@ -175,6 +175,10 @@ pub struct Paused<'a> {
 
 impl Paused<'_> {
     pub fn database(&self) -> &Database {
+        self.database
+    }
+
+    pub(crate) fn database_mut(&mut self) -> &mut Database {
         self.database
     }
 

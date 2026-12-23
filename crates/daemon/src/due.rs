@@ -20,6 +20,8 @@ pub struct Timings {
     pub quick_interval: Duration,
     /// At least this long between two quick passes of an account, however much is announced.
     pub quick_gap: Duration,
+    /// How long one quick pass in the background may take; past it, it counts as a failure.
+    pub quick_limit: Duration,
     /// The wait after the first failure; it doubles with each further one.
     pub retry_first: Duration,
     pub retry_longest: Duration,
@@ -43,6 +45,7 @@ impl Default for Timings {
             full_gap: Duration::from_secs(5 * 60),
             quick_interval: Duration::from_secs(45),
             quick_gap: Duration::from_secs(5),
+            quick_limit: Duration::from_secs(120),
             retry_first: Duration::from_secs(5),
             retry_longest: Duration::from_secs(5 * 60),
             lock_retry: Duration::from_secs(5),

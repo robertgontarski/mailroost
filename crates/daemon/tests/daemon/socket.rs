@@ -8,11 +8,11 @@ use std::thread;
 
 use mailroost_daemon::client::{Client, ClientError, RESTART_COMMAND};
 use mailroost_daemon::protocol::wire::MAX_REQUEST_BYTES;
-use mailroost_daemon::protocol::{FailureKind, Request, Response, Role, VERSION};
-use mailroost_daemon::server::{self, ServeError};
+use mailroost_daemon::protocol::{FailureKind, Request, Response, Role, TOO_MANY_AGENTS, VERSION};
+use mailroost_daemon::server::{self, Limits, ServeError};
 use serde_json::{Value, json};
 
-use crate::rig::{Daemon, PATIENCE, quiet};
+use crate::rig::{Daemon, PATIENCE, eventually, quiet};
 
 fn mode(path: &std::path::Path) -> u32 {
     fs::metadata(path).expect("the file").permissions().mode() & 0o777
@@ -248,4 +248,47 @@ fn a_request_that_fails_leaves_the_connection_usable() {
         Err(ClientError::Failed(failure)) if failure.kind == FailureKind::NotFound
     ));
     assert!(matches!(session.receive(), Ok(Response::Accounts(_))));
+}
+
+#[test]
+fn agents_that_hold_all_their_connections_are_refused_more_and_the_user_is_served() {
+    let mut daemon = Daemon::new(&[]);
+    daemon.limits = Limits {
+        connections: 3,
+        user_connections: 1,
+        ..Limits::default()
+    };
+    daemon.start(quiet());
+    let mut held = [Role::Agent, Role::Agent].map(|role| daemon.connect(role));
+    // why: an answered request shows that the connection has its slot
+    for session in &mut held {
+        session.send(&Request::AccountList);
+        assert!(matches!(session.receive(), Ok(Response::Accounts(_))));
+    }
+
+    let third = daemon.call(Role::Agent, &Request::AccountList);
+
+    assert!(matches!(
+        third,
+        Err(ClientError::Failed(failure)) if failure.message == TOO_MANY_AGENTS
+    ));
+    // why: a slot is given back after its answer was sent, and until then a connection is closed
+    eventually("the user is served", || served(&daemon, Role::User));
+
+    drop(held);
+    eventually("an agent is served again", || served(&daemon, Role::Agent));
+}
+
+/// Whether a new connection of `role` gets an answer.
+fn served(daemon: &Daemon, role: Role) -> bool {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            match Client::connect(&daemon.socket(), role).await {
+                Ok(mut client) => client.call(&Request::AccountList).await.is_ok(),
+                Err(_) => false,
+            }
+        })
 }

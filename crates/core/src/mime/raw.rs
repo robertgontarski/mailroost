@@ -25,7 +25,16 @@ pub struct RawMessage {
 
 /// Reads at most [`MAX_RAW_BYTES`] of a message. `full_size` is `RFC822.SIZE`, if known.
 pub fn parse_raw_message(raw: &[u8], full_size: Option<u64>) -> RawMessage {
-    let read = &raw[..raw.len().min(MAX_RAW_BYTES)];
+    parse_up_to(raw, MAX_RAW_BYTES, full_size)
+}
+
+/// [`parse_raw_message`] for a message the caller holds whole and has bounded itself.
+pub(crate) fn parse_whole_message(raw: &[u8]) -> RawMessage {
+    parse_up_to(raw, raw.len(), None)
+}
+
+fn parse_up_to(raw: &[u8], limit: usize, full_size: Option<u64>) -> RawMessage {
+    let read = &raw[..raw.len().min(limit)];
     let cut = read.len() < raw.len() || full_size.is_some_and(|size| size > read.len() as u64);
     let mut problems = Problems {
         truncated: cut,

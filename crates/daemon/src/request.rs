@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use mailroost_core::db::accounts::{self, AccountRowId};
 use mailroost_core::db::messages::{self, MessageId};
-use mailroost_core::db::{Database, mailboxes, threads};
+use mailroost_core::db::{Database, mailboxes, threads, words};
 use mailroost_core::imap::MailSource as _;
 use mailroost_core::search::{AccountScope, MaxResults, SearchOutcome, SearchRequest, search};
 use mailroost_core::sync::{SyncOptions, classify};
@@ -13,12 +13,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
 use crate::account;
+use crate::draft::{self, Wanted};
 use crate::protocol::{
     AccountInfo, AccountState, AccountStatus, DaemonState, DaemonStatus, Failure, FailureKind,
-    Folder, Request, Response, Role, SearchResults, ShownMessage, ThreadIds,
+    Folder, MAX_AGENT_SEARCH_BYTES, MAX_AGENT_SEARCH_WORDS, Request, Response, Role, SearchResults,
+    ShownMessage, ThreadIds,
 };
 use crate::schedule::{ManualSync, Schedule};
-use crate::state::{DatabaseState, State, connect, require_accounts, visible_accounts};
+use crate::state::{DatabaseState, State, require_accounts, visible_accounts};
 
 /// How long `status` waits for a database that is being opened before it says so.
 const OPENING_PATIENCE: Duration = Duration::from_secs(1);
@@ -34,6 +36,9 @@ fn allowed(role: Role, request: &Request) -> bool {
                 | Request::Read { .. }
                 | Request::Thread { .. }
                 | Request::Status
+                // why: a draft is the one thing an agent may change; a person sends it
+                | Request::CreateDraft { .. }
+                | Request::UpdateDraft { .. }
         ),
     }
 }
@@ -126,6 +131,27 @@ async fn handle(
         Request::Read { id } => Response::Message(Box::new(read(state, role, id).await?)),
         Request::Thread { id } => Response::Thread(thread(state, role, id).await?),
         Request::Status => Response::Status(status(state, schedule, role).await?),
+        Request::CreateDraft {
+            start,
+            to,
+            cc,
+            bcc,
+            text,
+        } => {
+            let wanted = Wanted::create(start, to, cc, bcc, text);
+            Response::Draft(draft::answer(state, schedule, role, wanted).await?)
+        }
+        Request::UpdateDraft {
+            id,
+            to,
+            cc,
+            bcc,
+            subject,
+            text,
+        } => {
+            let wanted = Wanted::update(id, to, cc, bcc, subject, text);
+            Response::Draft(draft::answer(state, schedule, role, wanted).await?)
+        }
     })
 }
 
@@ -138,16 +164,9 @@ async fn folders(
     let accounts = state.accounts(role).await?;
     require_accounts(&accounts)?;
     for account in accounts {
-        let server = state.server(&account.host, account.port);
         let listed = async {
             let password = state.password(&account).await?;
-            let mut source = connect(&server, &account.login, &password)
-                .await
-                .inspect_err(|error| {
-                    if error.refuses_password() {
-                        schedule.refused(account.row_id);
-                    }
-                })?;
+            let mut source = schedule.connect_asked(&account, &password).await?;
             let listed = source.list().await?;
             // why: the list is complete, so a failed goodbye changes nothing
             let _ = source.logout().await;
@@ -176,6 +195,23 @@ async fn folders(
     Ok(())
 }
 
+// why: the time of a search grows with its words, also by what only a closed account holds
+fn within_limits(text: &str, from: Option<&str>) -> Result<(), Failure> {
+    for value in [Some(text), from].into_iter().flatten() {
+        if value.len() > MAX_AGENT_SEARCH_BYTES || words::count(value)? > MAX_AGENT_SEARCH_WORDS {
+            return Err(Failure::new(
+                FailureKind::Usage,
+                format!(
+                    "a search of an agent takes at most {} KiB and {MAX_AGENT_SEARCH_WORDS} words \
+                     in `text` and in `from`",
+                    MAX_AGENT_SEARCH_BYTES / 1024
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn find(
     state: &Arc<State>,
     role: Role,
@@ -192,8 +228,11 @@ async fn find(
             )
         })?,
     };
+    if role == Role::Agent {
+        within_limits(&text, from.as_deref())?;
+    }
     state
-        .query(move |database| {
+        .query_as(role, move |database| {
             let accounts = visible_accounts(database, role)?;
             let ids: Vec<AccountRowId> = accounts.iter().map(|account| account.row_id).collect();
             // why: an agent hears the same when there is no account and when all are hidden
@@ -226,7 +265,7 @@ async fn find(
 
 async fn read(state: &Arc<State>, role: Role, id: i64) -> Result<ShownMessage, Failure> {
     state
-        .query(move |database| {
+        .query_as(role, move |database| {
             let message = MessageId(id);
             let login = owner(database, role, message)?;
             let content =
@@ -238,7 +277,7 @@ async fn read(state: &Arc<State>, role: Role, id: i64) -> Result<ShownMessage, F
 
 async fn thread(state: &Arc<State>, role: Role, id: i64) -> Result<ThreadIds, Failure> {
     state
-        .query(move |database| {
+        .query_as(role, move |database| {
             let message = MessageId(id);
             let login = owner(database, role, message)?;
             let thread =
@@ -252,7 +291,7 @@ async fn thread(state: &Arc<State>, role: Role, id: i64) -> Result<ThreadIds, Fa
         .await
 }
 
-fn missing(message: MessageId) -> Failure {
+pub(crate) fn missing(message: MessageId) -> Failure {
     Failure::new(
         FailureKind::NotFound,
         format!("there is no message with id {}", message.0),
@@ -262,7 +301,11 @@ fn missing(message: MessageId) -> Failure {
 /// The login of the account of a message that this role may see.
 // why: decided before anything of the message is read, so that nothing about a hidden message, not
 // even a failure to read it, differs from a missing one
-fn owner(database: &Database, role: Role, message: MessageId) -> Result<String, Failure> {
+pub(crate) fn owner(
+    database: &Database,
+    role: Role,
+    message: MessageId,
+) -> Result<String, Failure> {
     let account =
         accounts::of_message(database.connection(), message)?.ok_or_else(|| missing(message))?;
     Ok(visible_accounts(database, role)?
@@ -289,7 +332,7 @@ async fn status(
         DatabaseState::Failed(failure) => DaemonState::Failed(failure),
         DatabaseState::Ready(_) => {
             let known = state
-                .query(move |database| {
+                .query_as(role, move |database| {
                     let mut known = Vec::new();
                     for account in visible_accounts(database, role)? {
                         let synchronized = mailboxes::list(database.connection(), account.row_id)?

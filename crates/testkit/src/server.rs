@@ -17,8 +17,8 @@ use crate::certificate::{CertificateKind, Identity};
 use crate::command::{self, Token};
 use crate::fault::{Action, Fault, Plan};
 use crate::fetch::{self, Item, Reply};
-use crate::mime::string;
-use crate::store::{Folder, Store};
+use crate::mime::{Entity, string};
+use crate::store::{Folder, Message, Store};
 use crate::view::View;
 use crate::write;
 
@@ -880,17 +880,36 @@ fn search(store: &Store, session: &Session, arguments: &[Token]) -> Answer {
     };
     let words: Vec<String> = arguments.iter().map(Token::text).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let set = match words.as_slice() {
-        [all] if all.eq_ignore_ascii_case("ALL") => None,
-        [uid, set] if uid.eq_ignore_ascii_case("UID") => Some(*set),
+    let largest = largest_uid(folder);
+    let matches: Box<dyn Fn(&Message) -> bool + '_> = match words.as_slice() {
+        [all] if all.eq_ignore_ascii_case("ALL") => Box::new(|_| true),
+        [uid, set] if uid.eq_ignore_ascii_case("UID") => {
+            Box::new(move |message| command::in_set(set, message.uid, largest))
+        }
+        // why: a real server matches any part of the value, whatever its case
+        [header, name, value] if header.eq_ignore_ascii_case("HEADER") => {
+            let value = value.to_ascii_lowercase();
+            Box::new(move |message| {
+                Entity::parse(&message.content)
+                    .field(name)
+                    .is_some_and(|field| {
+                        String::from_utf8_lossy(&field)
+                            .to_ascii_lowercase()
+                            .contains(&value)
+                    })
+            })
+        }
+        [item, id] if item.eq_ignore_ascii_case("X-GM-MSGID") && store.gmail => {
+            let id: Option<u64> = id.parse().ok();
+            Box::new(move |message| Some(message.gmail_message_id) == id)
+        }
         _ => return Answer::new(Status::Bad),
     };
-    let largest = largest_uid(folder);
     let uids: BTreeSet<u32> = folder
         .messages
         .iter()
+        .filter(|message| matches(message))
         .map(|message| message.uid)
-        .filter(|&uid| set.is_none_or(|set| command::in_set(set, uid, largest)))
         .collect();
     let found: String = uids.iter().map(|uid| format!(" {uid}")).collect();
     Answer {

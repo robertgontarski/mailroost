@@ -11,7 +11,6 @@ use tokio::time;
 
 use crate::protocol::Failure;
 use crate::schedule::{Shared, random};
-use crate::state::connect;
 
 /// Runs until it is aborted, the password is refused or the server cannot `IDLE`.
 pub(crate) async fn run(shared: Arc<Shared>, account: Account) {
@@ -45,8 +44,7 @@ async fn session(
     failures: &mut u32,
 ) -> Result<End, Failure> {
     let password = shared.password(account).await?;
-    let server = shared.state.server(&account.host, account.port);
-    let mut source = match connect(&server, &account.login, &password).await {
+    let mut source = match shared.connect(account, &password).await {
         Ok(source) => source,
         Err(error) if error.refuses_password() => return Ok(End::PasswordRefused),
         Err(error) => return Err(error.into()),
