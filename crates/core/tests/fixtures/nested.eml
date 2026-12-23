@@ -1,0 +1,47 @@
+From: Anna Zmyślona <anna@example.com>
+To: jan@example.com
+Subject: Zagnieżdżona
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=outer
+
+--outer
+Content-Type: multipart/alternative; boundary=alt
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+Wersja tekstowa o żółwiu.
+--alt
+Content-Type: multipart/related; boundary=rel
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Wersja <b>HTML</b> o żółwiu.</p></body></html>
+--rel
+Content-Type: image/png; name="logo.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel--
+--alt--
+--outer
+Content-Type: text/plain; charset=utf-8
+
+Stopka listy.
+--outer
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="faktura.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQ=
+--outer
+Content-Type: message/rfc822
+Content-Disposition: attachment; filename="przekazana.eml"
+
+From: piotr@example.com
+Subject: Wewnętrzna
+Content-Type: text/plain; charset=utf-8
+
+Treść przekazanej wiadomości.
+--outer--

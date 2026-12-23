@@ -1,0 +1,38 @@
+[package]
+name = "mailroost-core"
+description = "Accounts, synchronization, encrypted storage and search for Mailroost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+keyring-core = "1.1.0"
+# why: the only way to read the OSStatus that tells a locked keychain from a refusal
+security-framework = "3.7"
+
+[dependencies]
+async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
+imap-proto = "0.17"
+# why: async-imap writes the password and mail content at TRACE; this removes that level from
+# every build
+log = { workspace = true, features = ["max_level_debug", "release_max_level_debug"] }
+mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+# why: 0.44 does not work with rusqlite_migration yet
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled-sqlcipher", "cache"] }
+rusqlite_migration = "2.9.0"
+
+[dev-dependencies]
+mailroost-testkit = { path = "../testkit" }
+tempfile = { workspace = true }
+# why: the default features would add `ring`, a second crypto library
+testcontainers = { version = "=0.29.2", default-features = false, features = ["aws-lc-rs"] }

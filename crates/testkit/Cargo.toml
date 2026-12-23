@@ -1,0 +1,17 @@
+[package]
+name = "mailroost-testkit"
+description = "Internal test support for Mailroost; use only as a dev-dependency"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }

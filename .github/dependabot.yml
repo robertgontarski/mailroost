@@ -1,0 +1,36 @@
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # why: rusqlite_migration does not support rusqlite 0.44 yet; `update-types`
+      # leaves security updates on, which a `versions` rule would block
+      - dependency-name: rusqlite
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+      # why: mail-parser and imap-proto are pinned on purpose and move only by hand
+      - dependency-name: mail-parser
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: imap-proto
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

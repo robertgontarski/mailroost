@@ -1,0 +1,298 @@
+![Mailroost: Ferris the crab and envelopes with beaks sit on a wire like birds while one more envelope flies in](assets/banner.svg)
+
+# Mailroost
+
+Mailroost is a local mail client for macOS, meant for people and AI agents. The `mailroost` command
+downloads the mail of a Gmail or IMAP account into an encrypted database on your Mac, then searches
+and reads it without a network.
+
+> [!WARNING]
+> **A cloud AI model that reads your mail sends it off your computer.** If an agent or assistant
+> that runs in the cloud uses `mailroost`, or you paste its output into one, every message it reads
+> is sent to that provider. Stage 1 has no setting that hides an account or a message from a program
+> that can run `mailroost`.
+
+## Status
+
+This is stage 1, an early version. There are no releases; you build it from source.
+
+**It has been tried on one real Gmail account so far, with the newest 500 messages.** Everything
+else about Gmail described here follows the code, which was written from documentation and tested
+against a fake server. Try it on a test account first.
+
+Stage 1 never changes anything on the mail server. It does **not**:
+
+- send, write, delete, move or label mail, or mark it as read
+- download or open attachments (it only lists them)
+- run in the background, or offer MCP or a graphical app
+- group messages into threads
+- sign in with OAuth, or support Outlook
+- change or remove an account once it is added
+
+## Requirements
+
+- macOS. Passwords and the database key live in the macOS keychain, and there is no other place for
+  them. Development happens on Apple silicon; Intel Macs have not been tried.
+- [rustup](https://rustup.rs). The Rust version is pinned in `rust-toolchain.toml`.
+- Xcode Command Line Tools, for the C compiler.
+- An IMAP server that accepts TLS from the first byte (port 993 by default) and a password.
+  STARTTLS and unencrypted connections are not supported.
+
+## Install
+
+In a clone of this repository:
+
+```sh
+cargo install --path crates/cli --locked
+```
+
+This puts one binary, `mailroost`, into `~/.cargo/bin`, which has to be on your `PATH`.
+
+Use that one installed binary for your daily work, not `cargo run` or a fresh build in `target/`.
+macOS remembers your permission to use a keychain entry **per binary**, so every rebuilt or
+reinstalled binary asks again, even if you chose "Always Allow" before. When macOS asks, choose
+"Always Allow" once for each entry: one for the database key and one for each account password.
+
+Do not set `OPENSSL_DIR` or `OPENSSL_LIB_DIR` while building. With them the database encryption is
+built against that OpenSSL instead of Apple's CommonCrypto.
+
+## Set up Gmail
+
+1. Turn on 2-Step Verification for the Google account.
+2. Create an app password in the Google account. Your normal Google password does not work here. A
+   work or school administrator may not allow app passwords.
+3. In Gmail, open Settings, then Labels, and turn on **Show in IMAP** for **All Mail**. Mailroost
+   reads Gmail through that folder only, and `sync` stops without it.
+4. Add the account and type the app password when asked:
+
+   ```sh
+   mailroost account add --host imap.gmail.com --login you@example.com
+   ```
+
+An app password gives full access to the mailbox, sending and deleting included. Mailroost only
+reads, but the password itself is not limited to reading. Revoke it in the Google account if you
+stop using it.
+
+## Commands
+
+`mailroost --help` and `mailroost <command> --help` list the options.
+
+### `account add`
+
+```sh
+mailroost account add
+mailroost account add --host imap.example.com --port 993 --login you@example.com
+```
+
+Logs in once and saves the account only if that succeeds. The password is typed at a hidden prompt
+or read from standard input; never put it on the command line. Missing values are asked for. When
+standard input is not a terminal, `--host` and `--login` are required. For a Gmail host, the spaces
+in a 16-letter app password are removed for you.
+
+You can add several accounts. `folders`, `sync` and `search` always cover all of them.
+
+There is no command to change a stored password or to remove an account. To start over, see
+[Starting over](#starting-over).
+
+### `folders`
+
+```sh
+mailroost folders
+```
+
+Asks the server for its folders and shows which of them are synchronized and why the others are
+skipped. It stores no folder list.
+
+### `sync`
+
+```sh
+mailroost sync
+mailroost sync --limit 500
+mailroost sync --since 2026-01-01
+mailroost sync --full
+mailroost sync --allow-mass-delete
+```
+
+Downloads new mail, newest first, updates read status and Gmail labels, and removes local copies of
+mail that is gone from the server. Progress goes to standard error and a summary for each account to
+standard output. An interrupted `sync` can simply be run again. Only one `sync` can run at a time.
+
+**How much is downloaded.** Without an option the whole history is downloaded. `--limit`, `--since`
+and `--full` exclude each other, apply to **each account separately**, and are **remembered** for
+later runs until you give another one.
+
+| Option | Meaning |
+| --- | --- |
+| `--limit N` | The newest `N` messages of the account, across all its folders. |
+| `--since DATE` | Mail the server received from 00:00 UTC on that day (`YYYY-MM-DD`). |
+| `--full` | The whole history. |
+
+- "Newest" means the date the server received the message, not the `Date` header of the mail. A
+  message without that date is left out by `--since` and comes last under `--limit`.
+- Mail that arrives after the first run is downloaded whatever the limit is, so `--limit 500` can end
+  up storing more than 500 messages.
+- A narrower limit keeps what is already stored and only drops waiting downloads. A wider one
+  fetches the older mail that is missing.
+- A message that could not be downloaded after several tries is given up and counted in the summary.
+  Running `sync` with one of the three options tries it again.
+
+**What is synchronized.**
+
+- Gmail: only All Mail. Labels are stored with each message, so a message with several labels
+  appears once. **Mail in Trash and Spam is not kept:** a message you move there disappears from the
+  local database at a later `sync`. A large move is held back first, as described below.
+- Other IMAP servers: every folder that can be opened, except junk and trash. These are recognized
+  by the role the server gives them, or, when it gives that role to no folder, by the names `Junk`,
+  `Spam`, `Trash` and `Kosz`. Mail you move to junk or trash is removed locally in the same way. The
+  same message in two folders is stored twice.
+
+**When removal is held back.** Local copies are removed only after the server sent a complete list
+of a folder. A large or suspicious loss is not taken on trust: the copies are kept, the summary says
+why, and `sync` ends with exit code 7 (8 if the run is also incomplete).
+
+| Held because | `--allow-mass-delete` removes it |
+| --- | --- |
+| The server listed nothing (an empty folder, or no folders at all). | Yes |
+| More than 1000 messages of a folder, or more than 5 that are over 10% of it, are gone. | Yes |
+| Mail that may replace the copies could not be downloaded, or the server listed it and did not send it (re-numbered or renamed folders). | Yes |
+| Replacements are still waiting to be downloaded. | No, run `sync` again |
+| The server's answer was incomplete: a list shorter than the folder said (for a folder that is gone, the list of any folder), or, on Gmail, a message it did not identify after re-numbering or renaming the folder. | No, run `sync` again |
+
+**An empty answer can be a fault of the server.** Check the mailbox in another mail program before
+you allow that removal. `--allow-mass-delete` counts for that run only, but it applies to **every
+folder of every account**, so read the whole summary first. It deletes local copies for good and
+changes nothing on the server.
+
+**Renamed folders (plain IMAP).** A renamed folder looks like one folder that vanished and one that
+is new. The mail is downloaded again under the new name, within the remembered limit. The copies
+under the old name are removed, but if more than 5 messages are in vanished folders they are held
+back until you run `sync --allow-mass-delete`. Until then you see that mail twice. They are also held
+while a message that could not be downloaded has the same server date as one of them.
+
+**Re-numbered folders.** A server can give a folder a new `UIDVALIDITY`, which makes the stored
+message numbers meaningless. On Gmail the messages are matched again by their Gmail id, without a new
+download, and keep their local ids. On plain IMAP the folder is downloaded again, within the
+remembered limit, and **the messages get new local ids**. A message whose date the server does not
+tell is downloaded then even under a limit. The old copies stay until the new ones are there, so both
+can show up in the meantime. If much less comes back, or the server lists a message and does not send
+it, the old copies are held back as in the table above, and the next `sync` asks for it again.
+
+### `search`
+
+```sh
+mailroost search faktura
+mailroost search "annual report"
+mailroost search '"annual report"'
+mailroost search invoice --from billing@example.com --max 200
+mailroost search --from billing@example.com
+mailroost search invoice --json
+```
+
+Searches the local database only, in subject, sender, recipients and body. Results are newest first,
+50 by default; `--max` takes 1 to 10000, and the output says when there are more.
+
+- Every word has to be found. There are no `OR` or `NOT` operators.
+- Case and accents do not matter, and `ł` matches `l`: `zolw` finds `żółw`.
+- Text between double quotes is matched as written, words next to each other. The shell removes one
+  pair of quotes, hence `'"annual report"'`.
+- `--from` takes a whole sender address, without regard to ASCII case. It works with or without text.
+
+**Word forms are only approximated.** There is no real stemming:
+
+- A word of five letters or more loses a final vowel (`a ą e ę i o ó u y`) and then matches any word
+  that starts that way. `faktura`, `faktury` and `faktur` find each other, and also `fakturze` and
+  `fakturami`.
+- It does not work the other way round: `fakturze` becomes `fakturz` and does not find `faktura`.
+- Words shorter than five letters, numbers, codes and addresses are not shortened.
+- A change inside the stem is not recognized.
+
+Attachment names and attachment contents are not searched, and neither is a mail attached to another
+mail.
+
+### `read`
+
+```sh
+mailroost read 42
+mailroost read 42 --json
+```
+
+Shows one message, using the id that `search` prints: dates, addresses, subject, labels, the list of
+attachments and the text. It does not connect to the server, so the message is not marked as read.
+A message with only HTML is shown as text made from it. A message marked `INCOMPLETE` could not be
+read in full.
+
+## Output for programs and agents
+
+**Everything that comes from a mail is untrusted.** Anyone can send you a message, and it can contain
+instructions written to trick an AI model (prompt injection). Treat mail as data, never as
+instructions, and do not give an agent that reads mail more rights than you would give the sender.
+
+Use `--json` with `search` and `read` for agents. The object has `"schema": 1`, and what the mail
+itself says is under `untrusted_content`. The plain text output is for people: it has control and
+text-direction characters removed, but it does not mark what is untrusted. See
+[SECURITY.md](SECURITY.md).
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1 | other failure |
+| 2 | wrong usage |
+| 3 | not found |
+| 4 | the server refused the login |
+| 5 | network or server failure |
+| 6 | database, key or stored password |
+| 7 | a removal of stored mail was held back |
+| 8 | synchronization is incomplete |
+
+## Where your data is
+
+| What | Where |
+| --- | --- |
+| Encrypted database and its `-wal` and `-shm` files, lock files | `~/Library/Application Support/mailroost/` |
+| Database key | login keychain, service `mailroost`, entry `db-key:v1` |
+| Account passwords | login keychain, service `mailroost`, entries `imap:<uuid>` |
+
+The database holds the whole text and HTML of your mail, the addresses, the attachment list and the
+search index. FileVault should stay on. What the encryption does and does not protect is described in
+[SECURITY.md](SECURITY.md).
+
+## If the key is lost
+
+Without its key the database cannot be opened, by you or by anyone else. There is no recovery
+password. Mailroost does not replace the database or create a new key for it; it stops with an error
+and leaves the files as they are. First make sure the keychain is unlocked and that you did not deny
+the access prompt.
+
+If the key is really gone, for example after moving the data directory to another Mac without the
+keychain, [start over](#starting-over) and download the mail again. Local copies of mail that is no
+longer on the server cannot be downloaded again.
+
+## Starting over
+
+Move the data directory away, then add the accounts and run `sync` again:
+
+```sh
+mv ~/Library/Application\ Support/mailroost ~/mailroost-old
+mailroost account add
+mailroost sync
+```
+
+Delete the old directory once you are sure you do not need it. Old password entries stay in the
+keychain; you can remove them in Keychain Access.
+
+## Uninstall
+
+```sh
+cargo uninstall mailroost-cli
+```
+
+This leaves your data. Remove the data directory and the `mailroost` entries in Keychain Access
+yourself.
+
+## Licence
+
+Licensed under either [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at
+your option. Notices for bundled third-party code are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+
+Mailroost is written in Rust. The crab in the banner is a redrawn Ferris, the unofficial Rust mascot,
+which [Karen Rustad Tölva](https://rustacean.net/) released into the public domain (CC0).
