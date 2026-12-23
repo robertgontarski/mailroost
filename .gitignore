@@ -1,0 +1,32 @@
+/target
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*
+id_rsa*
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Local tool state
+.claude/run-manifest.json
+.claude/loop.json
+.claude/loop.done
+.claude/loop-progress.md
+
+.DS_Store
