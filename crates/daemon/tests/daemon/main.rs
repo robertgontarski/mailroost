@@ -2,6 +2,7 @@
 
 mod access;
 mod drafts;
+mod journal;
 mod leak;
 mod rig;
 mod schedule;

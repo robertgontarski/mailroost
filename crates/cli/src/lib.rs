@@ -5,6 +5,7 @@
 //! data directory; this one opens neither the database nor the keychain nor a mail connection.
 
 mod account;
+mod agent;
 mod args;
 mod connection;
 mod daemon;
@@ -27,7 +28,7 @@ use clap::Parser as _;
 use clap::error::ErrorKind;
 use mailroost_core::secret_store::SecretStore;
 
-use args::{AccountCommand, Cli, Command};
+use args::{AccountCommand, AgentCommand, Cli, Command};
 use failure::Failure;
 
 /// Everything a command takes from its surroundings.
@@ -155,12 +156,15 @@ where
                 account::agent_access(&mut context, &arguments)
             }
         },
-        Command::Folders => folders::run(&mut context),
+        Command::Folders(arguments) => folders::run(&mut context, &arguments),
         Command::Sync(arguments) => sync::run(&mut context, &arguments),
         Command::Search(arguments) => search::run(&mut context, &arguments),
         Command::Read(arguments) => read::run(&mut context, &arguments),
         Command::Daemon { command } => daemon::run(&mut context, &command),
         Command::Mcp => mcp::run(&context),
+        Command::Agent { command } => match command {
+            AgentCommand::Log(arguments) => agent::log(&mut context, &arguments),
+        },
     };
     let result = result.and_then(|exit| {
         context.out.flush()?;
@@ -197,7 +201,7 @@ fn usage(args: &[OsString], error: &clap::Error, context: &mut Context<'_>) -> E
     // why: clap repeats what it does not understand, and after `account` that can be a password
     let subcommand = args.iter().enumerate().skip(1).find(|(_, argument)| {
         [
-            "account", "folders", "sync", "search", "read", "daemon", "mcp",
+            "account", "folders", "sync", "search", "read", "daemon", "mcp", "agent",
         ]
         .iter()
         .any(|name| argument.as_os_str() == *name)
@@ -217,7 +221,8 @@ fn account_usage(next: Option<&str>) -> &'static str {
     match next {
         Some("list") => "error: the command is `mailroost account list [--json]`\n",
         Some("agent-access") => {
-            "error: the command is `mailroost account agent-access <NUMBER> on|off`\n\
+            "error: the command is `mailroost account agent-access <NUMBER> \
+             [off|read|draft|send|on] [--organize on|off]`, with a level, `--organize` or both\n\
              `mailroost account list` shows the numbers.\n"
         }
         _ => {

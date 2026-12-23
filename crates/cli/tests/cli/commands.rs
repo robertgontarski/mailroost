@@ -294,7 +294,8 @@ fn a_held_back_removal_is_explained_and_happens_only_with_consent() {
     for expected in [
         "KEPT",
         "INBOX (messages kept: 10), because this is too many",
-        "mailroost sync --allow-mass-delete",
+        "\n  To delete the local copies for good, run `mailroost sync --allow-mass-delete`. It \
+         applies to every folder of every account. Nothing changes on the server.\n",
     ] {
         assert!(held.out.contains(expected), "{expected}: {}", held.out);
     }
@@ -500,4 +501,217 @@ fn accounts_are_listed_with_their_number_and_agent_access_is_switched_by_number(
     );
     assert_eq!(access(), false);
     assert_eq!(unknown.exit, Exit::NotFound, "{}", unknown.err);
+}
+
+/// A server whose inbox and one more folder hold this many messages.
+fn two_folders(second: &str, inbox: u32, other: u32) -> FakeServer {
+    let mut store = inbox_of(inbox);
+    store.add_folder(Folder::new(second));
+    for n in 1..=other {
+        store.add(second, Message::plain(&format!("{second}-{n}"), "weekly"));
+    }
+    FakeServer::start(store)
+}
+
+#[test]
+fn with_one_account_sync_prints_exactly_what_it_did_before_accounts_ran_side_by_side() {
+    let server = two_folders("Alpha", 2, 1);
+    let mut mailroost = Mailroost::new();
+    mailroost.add(&server);
+
+    let run = mailroost.command(&["sync"]).ok();
+
+    assert_eq!(run.err, ONE_ACCOUNT_PROGRESS);
+    assert_eq!(run.out, ONE_ACCOUNT_SUMMARY);
+}
+
+const ONE_ACCOUNT_PROGRESS: &str = "Synchronizing user@example.test on localhost\n  \
+    reading folder INBOX\n  reading folder Alpha\n  messages to download: 3\n  \
+    downloaded 1 of 3\n  downloaded 3 of 3\n";
+const ONE_ACCOUNT_SUMMARY: &str =
+    "user@example.test on localhost: 3 downloaded, 0 updated, 0 removed\n";
+
+#[test]
+fn with_two_accounts_every_line_of_progress_and_every_summary_names_its_own_account() {
+    let first = two_folders("Alpha", 2, 1);
+    let second = two_folders("Beta", 3, 2);
+    let mut mailroost = Mailroost::new();
+    mailroost.add(&first);
+    mailroost.add(&second);
+
+    let run = mailroost.command(&["sync"]).ok();
+
+    let name = |server: &FakeServer| format!("{USER} on {}", server.host());
+    let mut progress: [Vec<&str>; 2] = Default::default();
+    let mut started = Vec::new();
+    for line in run.err.lines() {
+        if let Some(line) = line.strip_prefix("  [1] ") {
+            progress[0].push(line);
+        } else if let Some(line) = line.strip_prefix("  [2] ") {
+            progress[1].push(line);
+        } else {
+            started.push(line.to_owned());
+        }
+    }
+    started.sort();
+    assert_eq!(
+        started,
+        [
+            format!("Synchronizing {} [1]", name(&first)),
+            format!("Synchronizing {} [2]", name(&second)),
+        ],
+        "{}",
+        run.err
+    );
+    for (lines, own, other, total) in [
+        (&progress[0], "Alpha", "Beta", 3),
+        (&progress[1], "Beta", "Alpha", 5),
+    ] {
+        assert!(
+            lines.contains(&format!("reading folder {own}").as_str()),
+            "{}",
+            run.err
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains(other)),
+            "{}",
+            run.err
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| *line == format!("messages to download: {total}")),
+            "{}",
+            run.err
+        );
+    }
+    let downloaded: Vec<&str> = run
+        .out
+        .lines()
+        .filter(|line| line.contains(" downloaded"))
+        .collect();
+    assert_eq!(downloaded.len(), 2, "{}", run.out);
+    assert!(
+        [3, 5].iter().all(|count| downloaded
+            .iter()
+            .any(|line| line.contains(&format!("{count} downloaded")))),
+        "{}",
+        run.out
+    );
+    mailroost.settle(&second);
+
+    let alone = mailroost.command(&["sync", "--account", "2"]).ok();
+
+    assert!(
+        alone
+            .err
+            .starts_with(&format!("Synchronizing {}\n", name(&second))),
+        "{}",
+        alone.err
+    );
+    assert!(!alone.err.contains('['), "{}", alone.err);
+    assert!(!alone.err.contains("Alpha"), "{}", alone.err);
+}
+
+#[test]
+fn after_a_sync_of_one_account_the_hint_about_a_held_removal_names_that_account() {
+    let server = FakeServer::start(inbox_of(20));
+    let mut mailroost = Mailroost::new();
+    mailroost.add(&server);
+    mailroost.command(&["sync"]).ok();
+    mailroost.settle(&server);
+    server.update(|store| {
+        for uid in 1..=10 {
+            store.expunge("INBOX", uid);
+        }
+    });
+    let id = mailroost.accounts()[0].row_id.0.to_string();
+
+    let held = mailroost.command(&["sync", "--account", &id]);
+
+    assert_eq!(held.exit, Exit::Held, "{}{}", held.out, held.err);
+    let hint = format!(
+        "\n  To delete the local copies for good, run `mailroost sync --account {id} \
+         --allow-mass-delete`. It applies to every folder of that account. Nothing changes on the \
+         server.\n"
+    );
+    assert!(held.out.contains(&hint), "{}", held.out);
+    let allowed = mailroost
+        .command(&["sync", "--account", &id, "--allow-mass-delete"])
+        .ok();
+    assert!(allowed.out.contains("10 removed"), "{}", allowed.out);
+}
+
+/// Two synchronized accounts, numbered 1 and 2, with a folder of their own each.
+fn two_synchronized_accounts() -> (Mailroost, [FakeServer; 2]) {
+    let servers = [two_folders("Alpha", 0, 1), two_folders("Beta", 0, 1)];
+    let mut mailroost = Mailroost::new();
+    for server in &servers {
+        mailroost.add(server);
+    }
+    mailroost.command(&["sync"]).ok();
+    for server in &servers {
+        mailroost.settle(server);
+    }
+    let numbers: Vec<i64> = mailroost.accounts().iter().map(|a| a.row_id.0).collect();
+    assert_eq!(numbers, [1, 2]);
+    (mailroost, servers)
+}
+
+fn found(mailroost: &Mailroost, args: &[&str]) -> Vec<String> {
+    let mut subjects = mailroost.subjects(args);
+    subjects.sort();
+    subjects
+}
+
+#[test]
+fn search_with_an_account_finds_only_its_mail_and_a_missing_account_is_not_found() {
+    let (mailroost, _servers) = two_synchronized_accounts();
+
+    let first = found(&mailroost, &["weekly", "--account", "1"]);
+    let second = found(&mailroost, &["weekly", "--account", "2"]);
+    let both = found(&mailroost, &["weekly"]);
+    let missing = mailroost.command(&["search", "weekly", "--account", "99"]);
+
+    assert_eq!(first, ["Alpha-1"]);
+    assert_eq!(second, ["Beta-1"]);
+    assert_eq!(both, ["Alpha-1", "Beta-1"]);
+    assert_eq!(missing.exit, Exit::NotFound, "{}", missing.err);
+    assert!(missing.out.is_empty(), "{}", missing.out);
+}
+
+#[test]
+fn folders_with_an_account_lists_only_its_folders_and_a_missing_account_is_not_found() {
+    let (mailroost, _servers) = two_synchronized_accounts();
+
+    let second = mailroost.command(&["folders", "--account", "2"]).ok();
+    let missing = mailroost.command(&["folders", "--account", "99"]);
+
+    assert!(second.out.contains("Beta"), "{}", second.out);
+    assert!(!second.out.contains("Alpha"), "{}", second.out);
+    assert_eq!(missing.exit, Exit::NotFound, "{}", missing.err);
+    assert!(missing.out.is_empty(), "{}", missing.out);
+}
+
+#[test]
+fn sync_with_an_account_downloads_only_its_mail_and_a_missing_account_is_not_found() {
+    let (mailroost, servers) = two_synchronized_accounts();
+    for (server, subject) in servers.iter().zip(["new-in-first", "new-in-second"]) {
+        server.update(|store| {
+            store.add("INBOX", Message::plain(subject, "weekly"));
+        });
+    }
+
+    let missing = mailroost.command(&["sync", "--account", "99"]);
+    let after_missing = found(&mailroost, &["weekly"]);
+    let second = mailroost.command(&["sync", "--account", "2"]).ok();
+
+    assert_eq!(missing.exit, Exit::NotFound, "{}", missing.err);
+    assert!(missing.out.is_empty(), "{}", missing.out);
+    assert_eq!(after_missing, ["Alpha-1", "Beta-1"]);
+    assert!(second.out.contains("1 downloaded"), "{}", second.out);
+    assert_eq!(
+        found(&mailroost, &["weekly"]),
+        ["Alpha-1", "Beta-1", "new-in-second"]
+    );
 }

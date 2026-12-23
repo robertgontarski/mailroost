@@ -1,7 +1,7 @@
 //! What the schedule decides: what is due, how long to wait after a failure, which account is
 //! paused and whether the Mac slept. Nothing here waits or talks to anything; the time is passed in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use mailroost_core::db::accounts::AccountRowId;
@@ -164,8 +164,8 @@ impl Entry {
 pub(crate) struct Planner {
     timings: Timings,
     entries: BTreeMap<AccountRowId, Entry>,
-    /// The account of the full run that is under way.
-    running: Option<AccountRowId>,
+    /// The accounts whose full run is under way.
+    running: BTreeSet<AccountRowId>,
     /// Grows when every watching connection has to be opened again.
     generation: u64,
 }
@@ -175,7 +175,7 @@ impl Planner {
         Self {
             timings,
             entries: BTreeMap::new(),
-            running: None,
+            running: BTreeSet::new(),
             generation: 0,
         }
     }
@@ -186,6 +186,18 @@ impl Planner {
             .retain(|id, _| known.iter().any(|(found, _)| found == id));
         for &(id, synchronized) in known {
             self.entry(id, now).synchronized = synchronized;
+        }
+    }
+
+    /// Drops what is known of an account whose number no longer means it.
+    pub(crate) fn forget(&mut self, id: AccountRowId) {
+        self.entries.remove(&id);
+    }
+
+    /// Whether a folder of the account has saved progress, without waiting for the whole list.
+    pub(crate) fn synchronized(&mut self, id: AccountRowId, synchronized: bool) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.synchronized = synchronized;
         }
     }
 
@@ -230,30 +242,28 @@ impl Planner {
             .collect()
     }
 
-    /// The account that has waited longest for its full run.
-    pub(crate) fn full_due(&self, now: Instant) -> Option<AccountRowId> {
+    pub(crate) fn full_due(&self, now: Instant) -> Vec<AccountRowId> {
         self.entries
             .iter()
             .filter(|(_, entry)| {
                 entry.startable() && entry.full_due <= now && entry.full.allows(now)
             })
-            .min_by_key(|(_, entry)| entry.full_due)
             .map(|(&id, _)| id)
+            .collect()
     }
 
-    /// When something is due next; `None` when nothing will be.
-    pub(crate) fn next_due(&self) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter(|entry| entry.startable())
-            .flat_map(|entry| {
-                [
-                    (entry.full_due, &entry.full),
-                    (entry.quick_due, &entry.quick),
-                ]
-            })
-            .map(|(due, retry)| retry.not_before.map_or(due, |at| at.max(due)))
-            .min()
+    /// When something of the account is due next; `None` when nothing will be. Without `full`,
+    /// only its quick pass counts, as its full run waits for something else.
+    pub(crate) fn next_due(&self, id: AccountRowId, full: bool) -> Option<Instant> {
+        let entry = self.entries.get(&id).filter(|entry| entry.startable())?;
+        [
+            full.then_some((entry.full_due, &entry.full)),
+            Some((entry.quick_due, &entry.quick)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(due, retry)| retry.not_before.map_or(due, |at| at.max(due)))
+        .min()
     }
 
     /// Whether a request for the password of the account is waiting for its answer.
@@ -325,7 +335,7 @@ impl Planner {
             entry.reached = None;
         }
         entry.offline = offline;
-        // why: an account that just failed goes behind the others in the queue
+        // why: made again when the wait is over, also when a person asked for it while not due
         match pass {
             Pass::Full => entry.full_due = now,
             Pass::Quick => entry.quick_due = now,
@@ -401,12 +411,12 @@ impl Planner {
         (watched, self.generation)
     }
 
-    pub(crate) fn set_running(&mut self, id: Option<AccountRowId>) {
-        self.running = id;
-    }
-
-    pub(crate) fn running(&self) -> Option<AccountRowId> {
-        self.running
+    pub(crate) fn set_running(&mut self, id: AccountRowId, running: bool) {
+        if running {
+            self.running.insert(id);
+        } else {
+            self.running.remove(&id);
+        }
     }
 
     /// `None` for an account that nothing is going on with.
@@ -415,7 +425,7 @@ impl Planner {
         if entry.is_some_and(|entry| entry.refused) {
             return Some(AccountState::PasswordRefused);
         }
-        if self.running == Some(id) {
+        if self.running.contains(&id) {
             return Some(AccountState::Synchronizing);
         }
         // why: nothing is retried for an account that still waits for its first `sync`
@@ -483,8 +493,8 @@ mod tests {
 
         planner.failed(ONE, Pass::Full, failure, false, now, 0);
 
-        assert_eq!(planner.full_due(now + seconds(4)), None);
-        assert_eq!(planner.full_due(now + seconds(5)), Some(ONE));
+        assert_eq!(planner.full_due(now + seconds(4)), []);
+        assert_eq!(planner.full_due(now + seconds(5)), [ONE]);
     }
 
     #[test]
@@ -513,7 +523,7 @@ mod tests {
         planner.woke(now + seconds(1));
 
         assert_eq!(planner.quick_due(now + seconds(1)), [ONE, TWO]);
-        assert!(planner.full_due(now + seconds(1)).is_some());
+        assert!(!planner.full_due(now + seconds(1)).is_empty());
         assert_ne!(planner.watched().1, before);
     }
 
@@ -527,7 +537,7 @@ mod tests {
         planner.woke(now);
 
         assert_eq!(planner.quick_due(later), [TWO]);
-        assert_eq!(planner.full_due(later), Some(TWO));
+        assert_eq!(planner.full_due(later), [TWO]);
         assert_eq!(planner.watched().0, [TWO]);
         assert!(planner.state(ONE) == Some(AccountState::PasswordRefused));
 
@@ -545,7 +555,7 @@ mod tests {
         planner.woke(now);
 
         assert_eq!(planner.quick_due(now + seconds(3600)), []);
-        assert_eq!(planner.full_due(now + seconds(3600)), None);
-        assert_eq!(planner.next_due(), None);
+        assert_eq!(planner.full_due(now + seconds(3600)), []);
+        assert_eq!(planner.next_due(ONE, true), None);
     }
 }

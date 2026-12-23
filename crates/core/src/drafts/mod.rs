@@ -13,10 +13,10 @@
 //! | the old row is removed | a row for a draft that is gone, until the next full run | replaced |
 //! | a quick pass gives the new one a number | a new draft without a row, until the next pass | replaced, without a number |
 //!
-//! The database is written only under the lock of synchronization, and a new draft is stored only
-//! by a quick pass, exactly as any other mail: so no row of it can be doubled, and it has positions
-//! only in synchronized folders (on Gmail the one with all mail). Whatever a death of the program
-//! leaves behind, the next runs repair.
+//! The database is written only under the lock of synchronization of the account, and a new draft
+//! is stored only by a quick pass, exactly as any other mail: so no row of it can be doubled, and it
+//! has positions only in synchronized folders (on Gmail the one with all mail). Whatever a death of
+//! the program leaves behind, the next runs repair.
 
 mod compare;
 mod error;
@@ -37,9 +37,10 @@ use server::Server;
 
 /// Where a change writes what the server has confirmed.
 pub enum Writer<'a, 'run> {
-    /// The lock of synchronization is taken for each write.
+    /// The lock of synchronization of the account is taken for each write.
     Database(&'a mut Database),
-    /// A full run that is paused between two batches and holds the lock.
+    /// A full run that is paused between two batches and holds the lock of its account; for
+    /// another account the lock of that one is taken.
     Paused(&'a mut Paused<'run>),
 }
 
@@ -169,7 +170,7 @@ pub async fn update<'a, 'run: 'a, D: DraftStore, S: MailSource>(
     server.logout().await;
 
     if fate == OldVersion::Moved {
-        local::forget(&mut writer, message, old.position).await;
+        local::forget(&mut writer, account.row_id, message, old.position).await;
     }
     let new = local::saved(
         &mut writer,

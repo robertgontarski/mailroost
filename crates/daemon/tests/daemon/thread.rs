@@ -1,7 +1,7 @@
 //! The thread request: its numbers in order, and what each role gets.
 
 use mailroost_daemon::client::ClientError;
-use mailroost_daemon::protocol::{FailureKind, Request, Response, Role, ThreadIds};
+use mailroost_daemon::protocol::{AccessLevel, FailureKind, Request, Response, Role, ThreadIds};
 use mailroost_testkit::{Folder, Message, Store};
 
 use crate::rig::{Daemon, PASSWORD, Server, USER, quiet};
@@ -55,7 +55,8 @@ fn a_thread_is_listed_oldest_first_and_is_missing_for_an_agent_until_the_account
     let closed = thread(&daemon, Role::Agent, reply);
     let allow = Request::AgentAccess {
         account,
-        allowed: true,
+        level: Some(AccessLevel::Draft),
+        organize: None,
     };
     daemon.call(Role::User, &allow).expect("allowed");
     let opened = thread(&daemon, Role::Agent, reply).expect("a thread");

@@ -3,7 +3,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 
-use mailroost_core::db::accounts::{self, Account, AccountKind, SinceDate, SyncLimit};
+use mailroost_core::db::accounts::{self, Account, AccountKind, AgentLevel, SinceDate, SyncLimit};
+use mailroost_core::db::actions::{self, Action, Entry, NewEntry, Outcome};
 use mailroost_core::db::mailboxes::{
     self, Mailbox, MailboxId, MailboxListing, MailboxProgress, MailboxRole, MailboxUid,
 };
@@ -86,7 +87,8 @@ fn accounts_and_folders_come_back_unchanged_after_reopening() {
                 port: gmail.port,
                 login: gmail.login,
                 limit: SyncLimit::Newest(number(500)),
-                agent_access: false,
+                agent_level: AgentLevel::None,
+                agent_organize: false,
             },
             Account {
                 row_id: other_id,
@@ -96,7 +98,8 @@ fn accounts_and_folders_come_back_unchanged_after_reopening() {
                 port: other.port,
                 login: other.login,
                 limit: since,
-                agent_access: false,
+                agent_level: AgentLevel::None,
+                agent_organize: false,
             },
         ]
     );
@@ -272,4 +275,147 @@ fn the_queue_comes_back_after_reopening_newest_first_across_folders() {
         queue::mark_failed(connection, position(archive, 4), QueueErrorCode(7)),
         Err(DbError::RowMissing)
     );
+}
+
+fn log_entry(database: &mut Database, happened_at: i64, action: Action, outcome: Outcome) {
+    let entry = NewEntry {
+        happened_at,
+        action,
+        account: None,
+        message: None,
+        outcome: Some(outcome),
+    };
+    actions::add(database.connection_mut(), &entry).expect("an entry");
+}
+
+fn logged(database: &Database, action: Action) -> Vec<Entry> {
+    let mut entries = actions::list(database.connection(), 0, u32::MAX).expect("the log");
+    entries.retain(|entry| entry.action == action);
+    entries
+}
+
+#[test]
+fn cleaning_the_log_drops_old_entries_and_surplus_reads_but_no_recent_change_or_refusal() {
+    let (directory, secrets) = (
+        TempDir::new().expect("temporary directory"),
+        InMemorySecretStore::new(),
+    );
+    let mut database = open(&directory, &secrets);
+    let now = 1_000_000_000;
+    let too_old = now - actions::KEPT_SECONDS - 1;
+    log_entry(&mut database, too_old, Action::AddAccount, Outcome::Done);
+    log_entry(&mut database, too_old, Action::Folders, Outcome::Refused);
+    log_entry(&mut database, now - 100, Action::CreateDraft, Outcome::Done);
+    log_entry(&mut database, now - 100, Action::Sync, Outcome::Refused);
+    log_entry(&mut database, now - 99, Action::Thread, Outcome::Done);
+    // why: as many newer reads as are kept, so that the one above is the one too many
+    database
+        .connection()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO agent_action (happened_at, action, is_change, result)
+             SELECT ?2, 3, 0, 0 FROM n",
+            [i64::from(actions::READS_KEPT), now - 10],
+        )
+        .expect("many reads");
+
+    while actions::clean(database.connection(), now).expect("clean") {}
+
+    for (action, left) in [
+        (Action::AddAccount, 0),
+        (Action::Folders, 0),
+        (Action::CreateDraft, 1),
+        (Action::Sync, 1),
+        (Action::Thread, 0),
+    ] {
+        assert_eq!(logged(&database, action).len(), left, "{action:?}");
+    }
+    assert_eq!(
+        logged(&database, Action::Read).len(),
+        actions::READS_KEPT as usize
+    );
+}
+
+#[test]
+fn cleaning_the_log_drops_the_oldest_refusals_beyond_their_cap_and_nothing_else() {
+    const SURPLUS: i64 = 1500;
+    let (directory, secrets) = (
+        TempDir::new().expect("temporary directory"),
+        InMemorySecretStore::new(),
+    );
+    let mut database = open(&directory, &secrets);
+    let now = 1_000_000_000;
+    // why: older than every refusal, so an age limit shared with them would take these first
+    for (action, outcome) in [
+        (Action::CreateDraft, Some(Outcome::Done)),
+        (Action::UpdateDraft, None),
+        (Action::Thread, Some(Outcome::Done)),
+    ] {
+        let entry = NewEntry {
+            happened_at: now - 200,
+            action,
+            account: None,
+            message: None,
+            outcome,
+        };
+        actions::add(database.connection_mut(), &entry).expect("an entry");
+    }
+    // why: the surplus is refused drafts for messages that do not exist, numbered to be told apart;
+    // the kept ones are failed reads; the successful reads are newer than all of them
+    for (count, happened_at, action, is_change, result, message) in [
+        (SURPLUS, now - 100, 6, 1, 7, "i"),
+        (i64::from(actions::REFUSALS_KEPT), now - 10, 3, 0, 1, "NULL"),
+        (10, now - 1, 2, 0, 0, "NULL"),
+    ] {
+        database
+            .connection()
+            .execute(
+                &format!(
+                    "WITH RECURSIVE n(i) AS
+                         (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                     INSERT INTO agent_action
+                         (happened_at, action, is_change, result, message_id)
+                     SELECT ?2, ?3, ?4, ?5, {message} FROM n"
+                ),
+                [count, happened_at, action, is_change, result],
+            )
+            .expect("many entries");
+    }
+
+    let more = actions::clean(database.connection(), now).expect("clean");
+    while actions::clean(database.connection(), now).expect("clean") {}
+
+    assert!(more, "one pass took the whole surplus");
+    assert_eq!(logged(&database, Action::CreateDraft).len(), 1);
+    assert_eq!(
+        logged(&database, Action::CreateDraft)[0].outcome,
+        Some(Outcome::Done)
+    );
+    assert_eq!(logged(&database, Action::UpdateDraft).len(), 1);
+    assert_eq!(logged(&database, Action::Thread).len(), 1);
+    assert_eq!(logged(&database, Action::Search).len(), 10);
+    assert_eq!(
+        logged(&database, Action::Read).len(),
+        actions::REFUSALS_KEPT as usize
+    );
+}
+
+#[test]
+fn equal_refusals_are_counted_together_for_one_hour_from_the_first() {
+    let (directory, secrets) = (
+        TempDir::new().expect("temporary directory"),
+        InMemorySecretStore::new(),
+    );
+    let mut database = open(&directory, &secrets);
+    let first = 1_000_000;
+
+    for later in [0, actions::REPEAT_SECONDS - 1, actions::REPEAT_SECONDS] {
+        log_entry(&mut database, first + later, Action::Sync, Outcome::Refused);
+    }
+
+    let entries: Vec<(i64, u32)> = logged(&database, Action::Sync)
+        .into_iter()
+        .map(|entry| (entry.happened_at - first, entry.count))
+        .collect();
+    assert_eq!(entries, [(actions::REPEAT_SECONDS, 1), (0, 2)]);
 }

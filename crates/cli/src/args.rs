@@ -5,6 +5,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mailroost_core::db::accounts::SinceDate;
 use mailroost_core::search::MaxResults;
+use mailroost_daemon::protocol::MAX_ACTIONS;
 
 const EXIT_CODES: &str = "\
 Exit codes:
@@ -34,8 +35,8 @@ pub(crate) enum Command {
         command: AccountCommand,
     },
     /// List the folders on the server and which of them are synchronized
-    Folders,
-    /// Download mail from every account; nothing changes on the server
+    Folders(FoldersArgs),
+    /// Download mail from every account, or from one; nothing changes on the server
     Sync(SyncArgs),
     /// Search the stored mail, without a network
     Search(SearchArgs),
@@ -48,6 +49,28 @@ pub(crate) enum Command {
     },
     /// Serve the accounts opened to agents over MCP on standard input and output
     Mcp,
+    /// Show what agents did
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentCommand {
+    /// List what agents asked for through MCP, newest first; an agent that runs commands in a
+    /// terminal acts as you and is not listed
+    Log(LogArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct LogArgs {
+    /// Show at most N entries [default: 50]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_ACTIONS)))]
+    pub(crate) max: Option<u32>,
+    /// Print JSON
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(Subcommand)]
@@ -73,9 +96,9 @@ pub(crate) struct RunArgs {
 pub(crate) enum AccountCommand {
     /// Add a Gmail or IMAP account; the password is asked for or read from standard input
     Add(AddArgs),
-    /// List the accounts and whether agents may see each of them
+    /// List the accounts and what agents may do with each of them
     List(ListArgs),
-    /// Let agents search and read the mail of one account, or no longer
+    /// Set what agents may do with one account
     AgentAccess(AgentAccessArgs),
 }
 
@@ -91,13 +114,39 @@ pub(crate) struct AgentAccessArgs {
     /// Number of the account, as `account list` shows it
     #[arg(value_name = "NUMBER", value_parser = clap::value_parser!(i64).range(1..))]
     pub(crate) account: i64,
-    pub(crate) access: Access,
+    /// Each level contains the ones before it; `on` means `draft`
+    #[arg(required_unless_present = "organize")]
+    pub(crate) access: Option<Access>,
+    /// Whether agents may organize the mail, whatever the level; no tool does that yet
+    #[arg(long, value_name = "on|off", hide_possible_values = true)]
+    pub(crate) organize: Option<Switch>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Access {
+    /// Hide the account from agents
+    Off,
+    /// Search and read
+    Read,
+    /// Also write drafts
+    Draft,
+    /// Also ask to send; nothing can be sent yet
+    Send,
+    /// The same as `draft`
+    On,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Switch {
     On,
     Off,
+}
+
+#[derive(Args)]
+pub(crate) struct FoldersArgs {
+    /// Only the account with this number, as `account list` shows it
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(i64).range(1..))]
+    pub(crate) account: Option<i64>,
 }
 
 #[derive(Args)]
@@ -115,6 +164,9 @@ pub(crate) struct AddArgs {
 
 #[derive(Args)]
 pub(crate) struct SyncArgs {
+    /// Only the account with this number, as `account list` shows it
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(i64).range(1..))]
+    pub(crate) account: Option<i64>,
     /// Keep the newest N messages of each account; remembered for later runs
     #[arg(long, value_name = "N", conflicts_with_all = ["since", "full"])]
     pub(crate) limit: Option<NonZeroU32>,
@@ -124,7 +176,8 @@ pub(crate) struct SyncArgs {
     /// Keep the whole history; remembered for later runs
     #[arg(long)]
     pub(crate) full: bool,
-    /// Delete local copies whose removal was held back, in every folder of every account
+    /// Delete local copies whose removal was held back, in every folder of every account that is
+    /// synchronized
     #[arg(long)]
     pub(crate) allow_mass_delete: bool,
 }
@@ -134,6 +187,9 @@ pub(crate) struct SearchArgs {
     /// Words to find; text between double quotes is matched as written
     #[arg(value_name = "TEXT")]
     pub(crate) text: Option<String>,
+    /// Only the account with this number, as `account list` shows it
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(i64).range(1..))]
+    pub(crate) account: Option<i64>,
     /// Only mail from this exact address
     #[arg(long, value_name = "ADDRESS")]
     pub(crate) from: Option<String>,

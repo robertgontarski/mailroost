@@ -42,6 +42,7 @@ pub(crate) enum Event<'a> {
     DraftSaved(AccountRowId),
     DraftReplaced(AccountRowId, OldVersion),
     DraftFailed(AccountRowId, FailureKind),
+    ActionLogFailed(FailureKind),
     Panicked {
         file: &'a str,
         line: u32,
@@ -90,6 +91,7 @@ impl Event<'_> {
             Self::DraftFailed(account, kind) => {
                 format!("account={} draft failed code={}", account.0, code(*kind))
             }
+            Self::ActionLogFailed(kind) => format!("activity log failed code={}", code(*kind)),
             // why: the full path of a source file can name the user who built the program
             Self::Panicked { file, line } => {
                 let file = Path::new(file).file_name().unwrap_or_default();
@@ -107,6 +109,7 @@ fn code(kind: FailureKind) -> &'static str {
         FailureKind::Authentication => "authentication",
         FailureKind::Server => "server",
         FailureKind::Database => "database",
+        FailureKind::Refused => "refused",
     }
 }
 

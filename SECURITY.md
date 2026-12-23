@@ -1,8 +1,9 @@
 # Security
 
 Mailroost is an early version. It has had no independent security audit. It has been tried on one
-real Gmail account, where the daemon synchronized the mail and saved one draft. There are no releases, so only the current `main`
-branch is maintained.
+real Gmail account, where the daemon synchronized the mail and saved one draft. That was before
+accounts were synchronized side by side; that, the access levels and the log of agents have not been
+tried on a real account. There are no releases, so only the current `main` branch is maintained.
 
 ## Reporting a problem
 
@@ -53,14 +54,18 @@ Only the daemon opens the database, the keychain and the mail connections. The c
   and the socket `0600`. A connection from another user is closed.
 - A connection names its role, `user` or `agent`, and the daemon decides every request by it. An
   `agent` may only list accounts, search, read messages and threads, ask for the status, and create
-  and update drafts. It sees and changes only accounts with agent access. A hidden account or message
-  gets the same answer as one that does not exist.
+  and update drafts. It sees only accounts with agent access, and creates and updates drafts only in
+  those at the level `draft` or `send`. A hidden account or message gets the same answer as one that
+  does not exist; a level that is too low is refused openly. An agent cannot read the log of agents.
 - The `text` and `from` of an agent's search take at most 1 KiB and 32 words each. Searches and reads
   of agents have their own connection to the database, so yours do not wait for them. Changes of
-  drafts take turns with synchronization: your `sync` can wait for those already queued.
+  drafts take turns with the synchronization of their account: your `sync` of that account can wait
+  for those already queued.
 - Agents cannot hold all connections to the socket. Connections that have not said who they are yet,
   or are being refused, can still fill them for up to 10 seconds.
 - The `mailroost` commands connect as `user`; the MCP server, `mailroost mcp`, connects as `agent`.
+- Each account is synchronized on its own, with its own connection to the database. All accounts
+  share that one encrypted database.
 
 **What `account agent-access` does not protect against.** The daemon enforces what a role may do, but
 it cannot check who chose the role. An agent with a terminal runs the commands as you, or connects to
@@ -75,24 +80,29 @@ An agent that measures this can learn that a word is common in mail it may not s
 **Message numbers are sequential** across all accounts, and an `agent` reads mail by these numbers.
 Gaps in the numbers it sees can reveal that hidden mail exists.
 
-**The log** holds times, events, account numbers and error codes, and for a crash a source file name
-and line. It never holds passwords, keys, logins, addresses, server or folder names, subjects or
-other mail content. Of a draft it records only that it was saved, replaced or failed.
+**The daemon's log** holds times, events, account numbers and error codes, and for a crash a source
+file name and line. It never holds passwords, keys, logins, addresses, server or folder names,
+subjects or other mail content. Of a draft it records only that it was saved, replaced or failed.
 
 ## AI agents
 
 `mailroost mcp` is an MCP server for agents, on standard input and output. It has been tried
 only briefly on a real account.
 
-Through it an agent **can**, for the accounts with agent access: list them (with server, port and
-login), search their mail, read messages and threads, headers, text and attachment names
-included, and save and replace [drafts](#drafts).
+What it can do depends on the level you set for each account with
+`mailroost account agent-access`: `off` (the default), `read`, `draft` or `send`.
+
+Through it an agent **can**, for the accounts at `read` or above: list them (with server, port, login
+and level), search their mail, and read messages and threads, headers, text and attachment names
+included. For the accounts at `draft` or `send` it can also save and replace [drafts](#drafts).
 
 Through it an agent **cannot** send mail, delete it, change any mail but a draft, open attachments,
-start a synchronization, add an account, change agent access, or see an account without agent access.
-`update_draft` does move the old version of a draft to the trash.
+start a synchronization, add an account, change agent access, read the log of agents, or see an
+account without agent access. `update_draft` does move the old version of a draft to the trash.
 
-**Opening an account to agents gives reading and writing drafts.** There is no separate permission.
+**`send` and `organize` allow nothing more yet.** You can set the level `send` and `--organize on`,
+but Mailroost cannot send mail and no tool organizes it. `send` allows what `draft` does. An account
+that was open to agents before there were levels has the level `draft`.
 
 - **What the agent reads leaves your computer** when its model runs in the cloud: it is sent to the
   provider of the model of the agent you connect. Mailroost cannot prevent this.
@@ -101,15 +111,33 @@ start a synchronization, add an account, change agent access, or see an account 
   says, and then use whatever else it can do. Give an agent that reads mail no more rights than you
   would give the senders.
 - **A mail can persuade an agent to write or overwrite a draft**, for example one that carries your
-  private mail to a stranger's address. An agent can replace any draft of an open account, yours
-  included, and the daemon does not limit how many drafts it saves. Read a draft, with all its
-  recipients, before you send it.
-- **The switch is not a sandbox.** It limits the MCP server, not an agent that also has a terminal:
-  such an agent can run the `mailroost` commands and see every account.
+  private mail to a stranger's address. An agent can replace any draft of an account at `draft` or
+  `send`, yours included, and the daemon does not limit how many drafts it saves. Read a draft, with
+  all its recipients, before you send it.
+- **The levels are not a sandbox.** They limit the MCP server, not an agent that also has a terminal:
+  such an agent can run the `mailroost` commands, see every account and raise the levels.
 - **A thread can hold a stranger's mail.** On a server other than Gmail, messages are tied by the ids
   in their headers, which a sender can forge. Do not take a message for part of a conversation, or
   for coming from one of its participants, because it appears in the thread. A thread never reaches
   into another account.
+
+## The log of agents
+
+`mailroost agent log` shows what agents asked for through MCP. It is a record for you to check, not a
+guard.
+
+- **It shows only the `agent` role.** An agent with a terminal acts as you: nothing it does is
+  recorded.
+- An entry holds a time, a code for the action, an internal id of the account, the message number the
+  agent asked for, a result and a count. It never holds mail content, subjects, addresses, file names,
+  search words or the text of a draft.
+- It is kept in the encrypted database for 90 days; of the successful reads only the newest 100,000,
+  and apart from them the newest 100,000 refusals and failures, failed attempts at a change
+  included. An agent can so push out older refusals, but not a change that was made or whose result
+  is unknown.
+- A change is recorded before it runs, and does not run when that fails. A read is not answered when
+  its entry cannot be written. While something else is writing to the database, a read can be answered
+  before its entry is written; if the daemon is killed then, the entry is lost.
 
 ## Drafts
 

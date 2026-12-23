@@ -20,6 +20,8 @@ pub enum FailureKind {
     Server,
     /// The database, its key or a stored password.
     Database,
+    /// An agent may not do this.
+    Refused,
 }
 
 /// It has no `Debug`, as a message can name an account.

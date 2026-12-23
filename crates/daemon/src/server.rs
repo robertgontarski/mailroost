@@ -229,6 +229,8 @@ async fn serve_on(socket: Socket, config: Config, stop: impl Future<Output = ()>
     if time::timeout(STOP_PATIENCE, &mut scheduled).await.is_err() {
         scheduled.abort();
     }
+    // why: after the connections and the account threads, whose ends are still recorded
+    state.journal.stop(STOP_PATIENCE).await;
     log.write(Event::Stopped);
 }
 
@@ -251,8 +253,14 @@ async fn connection(
             Ok(slot) => Some(slot),
             Err(_) => {
                 // why: a client sends its request before it reads an answer
-                let request = reader.read::<IgnoredAny>();
-                if let Ok(Ok(Some(_))) = time::timeout(limits.hello, request).await {
+                let request = reader.read::<Request>();
+                let request = match time::timeout(limits.hello, request).await {
+                    Ok(Ok(Some(request))) => Some(Some(request)),
+                    Ok(Err(WireError::Malformed)) => Some(None),
+                    _ => None,
+                };
+                if let Some(request) = request {
+                    request::turned_away(state, request.as_ref(), FailureKind::Other).await;
                     let failure = Failure::new(FailureKind::Other, TOO_MANY_AGENTS);
                     send(&mut writer, &Response::Failed(failure), limits).await?;
                 }
@@ -268,6 +276,9 @@ async fn connection(
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
             Err(error @ (WireError::Malformed | WireError::TooLong)) => {
+                if role == Role::Agent {
+                    request::turned_away(state, None, FailureKind::Usage).await;
+                }
                 let failure = Failure::new(FailureKind::Usage, UNREADABLE_REQUEST);
                 send(&mut writer, &Response::Failed(failure), limits).await?;
                 return Err(error);

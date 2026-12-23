@@ -25,6 +25,31 @@ macro_rules! text_enum {
     };
 }
 
+/// Stores a fieldless enum as the number its column's CHECK allows; any other number is an error.
+macro_rules! int_enum {
+    ($name:ident { $($variant:ident => $number:literal),+ $(,)? }) => {
+        impl rusqlite::types::ToSql for $name {
+            fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+                Ok(match self {
+                    $(Self::$variant => $number,)+
+                }
+                .into())
+            }
+        }
+
+        impl rusqlite::types::FromSql for $name {
+            fn column_result(
+                value: rusqlite::types::ValueRef<'_>,
+            ) -> rusqlite::types::FromSqlResult<Self> {
+                match value.as_i64()? {
+                    $($number => Ok(Self::$variant),)+
+                    number => Err(rusqlite::types::FromSqlError::OutOfRange(number)),
+                }
+            }
+        }
+    };
+}
+
 /// A row id of one table, so that ids of different tables cannot be swapped.
 macro_rules! row_id {
     ($name:ident) => {
@@ -47,7 +72,7 @@ macro_rules! row_id {
     };
 }
 
-pub(super) use {row_id, text_enum};
+pub(super) use {int_enum, row_id, text_enum};
 
 pub(super) fn to_integer(value: u64) -> Result<i64, DbError> {
     i64::try_from(value).map_err(|_| DbError::InvalidValue)

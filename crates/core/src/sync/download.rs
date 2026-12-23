@@ -12,17 +12,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::message::{self, Outcome, Outcomes, Source};
 use super::plan::{Active, Planned, Snapshot};
 use super::remote::{Failure, Remote, lost};
 use super::{FailureCode, Paused, Progress, SyncError, SyncSummary, pause};
-use crate::db::Database;
 use crate::db::accounts::AccountRowId;
 use crate::db::mailboxes::{MailboxId, MailboxUid, UidValidity};
 use crate::db::messages::{self, BodyState};
 use crate::db::queue::{self, QueueItem};
+use crate::db::{Database, DbError};
 use crate::imap::{ImapError, ImapErrorKind, MailSource};
 
 const BATCH: usize = 50;
@@ -133,7 +133,7 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     for batch in items.chunks(BATCH) {
         let mut work = run.groups(batch)?;
         while let Some(group) = work.pop_front() {
-            pause(run.database, &run.dates, between).await?;
+            pause(run.database, account, &run.dates, between).await?;
             let Some(&snapshot) = folders.get(&group.mailbox) else {
                 continue;
             };
@@ -183,11 +183,18 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
                 }
             };
             match fetched {
-                Ok(outcomes) => run.store(snapshot, &group, outcomes, &mut work)?,
+                Ok(outcomes) => {
+                    if let Err(error) = run.store(snapshot, &group, outcomes, &mut work) {
+                        // why: a write that waited too long says nothing about the messages; any
+                        // why: other failure may come from one of them, which stays counted
+                        if error == SyncError::Db(DbError::Busy) {
+                            run.take_back(&group.positions).ok();
+                        }
+                        return Err(error);
+                    }
+                }
                 Err(failure) => {
-                    run.in_transaction(|connection| {
-                        queue::lower_attempts(connection, &group.positions)
-                    })?;
+                    run.take_back(&group.positions)?;
                     match failure {
                         // why: the session was replaced meanwhile; the examine above sees it
                         Failure::Changed => work.push_front(group),
@@ -220,9 +227,20 @@ impl<F: FnMut(Progress)> Run<'_, F> {
         Ok(())
     }
 
+    /// Takes back the attempt counted for a fetch that the program survived.
+    fn take_back(&mut self, positions: &[MailboxUid]) -> Result<(), SyncError> {
+        let lower = |connection: &Connection| queue::lower_attempts(connection, positions);
+        match self.in_transaction(lower) {
+            // why: an attempt left counted reads as a death of the program, so it is worth a
+            // why: second wait
+            Err(SyncError::Db(DbError::Busy)) => self.in_transaction(lower),
+            done => done,
+        }
+    }
+
     fn in_transaction(
         &mut self,
-        change: impl FnOnce(&rusqlite::Connection) -> Result<(), crate::db::DbError>,
+        change: impl FnOnce(&Connection) -> Result<(), DbError>,
     ) -> Result<(), SyncError> {
         let transaction = self
             .database

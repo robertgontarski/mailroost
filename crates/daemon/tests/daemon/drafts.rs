@@ -9,7 +9,7 @@ use std::time::Duration;
 use mailroost_core::secret_store::{Secret, SecretError, SecretKey, SecretStore};
 use mailroost_daemon::client::ClientError;
 use mailroost_daemon::protocol::{
-    DraftStart, FailureKind, OldDraft, Person, Request, Response, Role,
+    AccessLevel, DraftStart, FailureKind, OldDraft, Person, Request, Response, Role,
 };
 use mailroost_daemon::server::Timings;
 use mailroost_testkit::{Action, Fault, Message, Store};
@@ -165,6 +165,41 @@ fn a_change_whose_client_left_after_the_append_began_is_finished() {
     assert_replaced(&server);
     assert_eq!(server.count("APPEND"), 1);
     assert_eq!(daemon.subjects(), ["first", "plan"]);
+}
+
+#[test]
+fn a_change_that_is_under_way_when_the_daemon_stops_is_finished() {
+    let server = Server::start_for_drafts(with_draft());
+    let proxy = Proxy::start(&server);
+    // why: far longer than the change needs, so that only a change that is cut off stays unfinished
+    let timings = Timings {
+        stop_patience: Duration::from_secs(20),
+        ..quiet()
+    };
+    let mut daemon = Daemon::started(&[&server], timings);
+    daemon.add_on(proxy.port);
+    daemon.sync();
+    let id = number_of(&daemon, "plan");
+    proxy.close();
+    let mut session = daemon.connect(Role::User);
+    session.send(&new_text(id));
+    eventually("the new version is sent", || {
+        proxy.step();
+        server.count("APPEND") == 1
+    });
+    assert_eq!(server.count("UID MOVE"), 0);
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            // why: the rest of the change is let through only once the daemon is stopping
+            thread::sleep(Duration::from_millis(500));
+            proxy.open();
+        });
+        daemon.stop();
+    });
+
+    assert_eq!(server.count("UID MOVE"), 1);
+    assert_replaced(&server);
 }
 
 #[test]
@@ -326,7 +361,8 @@ fn a_sync_by_hand_ends_while_agents_keep_asking_for_drafts() {
     daemon.sync();
     let open = Request::AgentAccess {
         account,
-        allowed: true,
+        level: Some(AccessLevel::Draft),
+        organize: None,
     };
     assert!(matches!(
         daemon.call(Role::User, &open),

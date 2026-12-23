@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mailroost_core::db::Database;
-use mailroost_core::db::accounts::{self, Account};
+use mailroost_core::db::accounts::{self, Account, AgentLevel};
 use mailroost_core::imap::{ImapError, ImapSource, MailSource as _, ServerConfig};
 use mailroost_core::secret_store::{Secret, SecretStore};
 use tokio::sync::{OnceCell, watch};
 use tokio::task;
 
+use crate::journal::{self, Journal};
 use crate::keys::Keys;
 use crate::log::{Event, Log};
 use crate::protocol::{Failure, FailureKind, Role};
@@ -28,6 +29,7 @@ pub(crate) struct State {
     pub(crate) data_dir: PathBuf,
     pub(crate) keys: Arc<Keys>,
     pub(crate) log: Log,
+    pub(crate) journal: Journal,
     extra_roots: Vec<Vec<u8>>,
     database: watch::Sender<DatabaseState>,
     // why: a search of an agent must not hold up what the user asks
@@ -41,7 +43,9 @@ impl State {
         secrets: Arc<dyn SecretStore>,
         extra_roots: Vec<Vec<u8>>,
     ) -> Arc<Self> {
+        let (journal, jobs) = Journal::new();
         let state = Arc::new(Self {
+            journal,
             log: Log::new(&data_dir),
             data_dir,
             keys: Arc::new(Keys::new(secrets)),
@@ -50,6 +54,7 @@ impl State {
             agent_database: OnceCell::new(),
         });
         state.open();
+        tokio::spawn(journal::write(Arc::clone(&state), jobs));
         state
     }
 
@@ -192,7 +197,7 @@ pub(crate) fn visible_accounts(database: &Database, role: Role) -> Result<Vec<Ac
     let mut accounts = accounts::list(database.connection())?;
     match role {
         Role::User => {}
-        Role::Agent => accounts.retain(|account| account.agent_access),
+        Role::Agent => accounts.retain(|account| account.agent_level >= AgentLevel::Read),
     }
     Ok(accounts)
 }
@@ -205,6 +210,61 @@ pub(crate) async fn connect(
     let mut source = ImapSource::new(server.clone());
     source.login(login, password).await?;
     Ok(source)
+}
+
+/// Refuses an agent what the level of this account does not allow. Only for an account out of
+/// [`visible_accounts`]: the refusal says that the account is there.
+pub(crate) fn permit(account: &Account, role: Role, needed: AgentLevel) -> Result<(), Failure> {
+    if role == Role::Agent && account.agent_level < needed {
+        return Err(Failure::new(
+            FailureKind::Refused,
+            "the access level of agents for this account does not allow this; the user can raise \
+             it in a terminal with `mailroost account agent-access <NUMBER> on`",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn no_account(number: i64) -> Failure {
+    Failure::new(
+        FailureKind::NotFound,
+        format!("there is no account {number}"),
+    )
+}
+
+/// The one with this number, or all of them when none is named. Fails also when there is no account
+/// at all.
+pub(crate) fn numbered_accounts(
+    mut accounts: Vec<Account>,
+    number: Option<i64>,
+) -> Result<Vec<Account>, Failure> {
+    require_accounts(&accounts)?;
+    if let Some(number) = number {
+        accounts.retain(|account| account.row_id.0 == number);
+        if accounts.is_empty() {
+            return Err(no_account(number));
+        }
+    }
+    Ok(accounts)
+}
+
+/// The only one of `accounts` with this login. The caller passes what its role may see, so that a
+/// hidden account neither answers nor makes an address ambiguous.
+pub(crate) fn addressed_account(accounts: Vec<Account>, login: &str) -> Result<Account, Failure> {
+    let mut named = accounts
+        .into_iter()
+        .filter(|account| account.login == login);
+    match (named.next(), named.next()) {
+        (Some(account), None) => Ok(account),
+        (Some(_), Some(_)) => Err(Failure::new(
+            FailureKind::Usage,
+            "several accounts have this address, so which one is meant cannot be told",
+        )),
+        (None, _) => Err(Failure::new(
+            FailureKind::NotFound,
+            "there is no account with this address",
+        )),
+    }
 }
 
 /// Fails when there is no account for a person to work with.
@@ -252,7 +312,11 @@ mod tests {
         let Ok(id) = added else {
             panic!("the account was not added");
         };
-        assert!(set_agent_access(&state, id.0, true).await.is_ok());
+        assert!(
+            set_agent_access(&state, id.0, Some(AgentLevel::Draft), None)
+                .await
+                .is_ok()
+        );
         let (entered, holding) = oneshot::channel();
         let (release, released) = mpsc::channel::<()>();
         let agent = Arc::clone(&state);
@@ -270,7 +334,7 @@ mod tests {
 
         let changed = time::timeout(
             Duration::from_secs(30),
-            set_agent_access(&state, id.0, false),
+            set_agent_access(&state, id.0, Some(AgentLevel::None), None),
         )
         .await
         .expect("the user waited for the query of the agent");

@@ -6,11 +6,13 @@
 //! cancels the request that is running.
 //!
 //! `folders` and `sync` are answered by several responses, the last of which is [`Response::Done`]
-//! or [`Response::Failed`]. Every other request is answered by exactly one response.
+//! or [`Response::Failed`]. Every other request is answered by exactly one response. The accounts of
+//! a `sync` run side by side, so their responses come mixed and each says which account it is about.
 //!
 //! No type that holds a password, a name, an address or mail content has `Debug`.
 
 mod account;
+mod agent;
 mod date;
 mod draft;
 mod failure;
@@ -25,7 +27,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub use account::{AccountInfo, AccountKind, Folder, FolderRole, Password, SkipReason};
+pub use account::{
+    AccessLevel, AccountChoice, AccountInfo, AccountKind, Folder, FolderRole, Password, SkipReason,
+};
+pub use agent::{
+    ActionName, ActionResult, AgentAction, AgentLog, DEFAULT_ACTIONS, MAX_ACTIONS, REMOVED_ACCOUNT,
+};
 pub use date::json_date;
 pub use draft::{DraftSaved, DraftStart, OldDraft};
 pub use failure::{Failure, FailureKind};
@@ -39,7 +46,7 @@ pub use sync::{Held, HoldReason, Progress, SyncLimit, SyncSummary};
 pub use text::{escape_json, fakes_output};
 
 /// Changes with every change of the messages that an older program would not understand.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 5;
 
 /// The failure of a request the daemon could not read, so nothing was done for it.
 pub const UNREADABLE_REQUEST: &str = "the request cannot be read";
@@ -83,22 +90,31 @@ pub enum Request {
         password: Password,
     },
     AccountList,
-    /// Opens an account to agents, or closes it.
+    /// Changes what agents may do with an account: answered by [`Response::AgentAccessSet`].
+    /// `None` keeps what the account has; one of the two has to be given.
     AgentAccess {
         account: i64,
-        allowed: bool,
+        level: Option<AccessLevel>,
+        organize: Option<bool>,
     },
     /// For each account [`Response::Folders`] or [`Response::AccountFailed`].
-    Folders,
+    Folders {
+        /// The number of the only account asked about; `None` for all of them.
+        account: Option<i64>,
+    },
     /// For each account [`Response::SyncStarted`], any number of [`Response::SyncWaiting`] and
     /// [`Response::SyncProgress`], then [`Response::SyncFinished`] or
     /// [`Response::AccountFailed`].
     Sync {
+        /// The number of the only account to synchronize; `None` for all of them.
+        account: Option<i64>,
         /// `None` keeps the remembered limit of each account.
         limit: Option<SyncLimit>,
         allow_mass_delete: bool,
     },
     Search {
+        /// The only account to search; `None` for all the role may see.
+        account: Option<AccountChoice>,
         text: String,
         from: Option<String>,
         /// `None` for the default number of results.
@@ -131,6 +147,11 @@ pub enum Request {
         subject: Option<String>,
         text: Option<String>,
     },
+    /// What agents did: answered by [`Response::AgentLog`]. Only a person may ask.
+    AgentLog {
+        /// `None` for [`DEFAULT_ACTIONS`].
+        max: Option<u32>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,14 +174,29 @@ pub enum Response {
         account: AccountInfo,
         failure: Failure,
     },
-    SyncStarted(AccountInfo),
-    /// The run is queued behind a synchronization in the background.
-    SyncWaiting,
-    SyncProgress(Progress),
-    SyncFinished(SyncSummary),
+    SyncStarted {
+        account: AccountInfo,
+        /// The request synchronizes more than one account.
+        several: bool,
+    },
+    /// The run of this account is queued behind a synchronization in the background.
+    SyncWaiting {
+        account: i64,
+        /// As in [`Response::SyncStarted`], which this can come before.
+        several: bool,
+    },
+    SyncProgress {
+        account: i64,
+        progress: Progress,
+    },
+    SyncFinished {
+        account: i64,
+        summary: SyncSummary,
+    },
     Found(SearchResults),
     Message(Box<ShownMessage>),
     Thread(ThreadIds),
     Status(DaemonStatus),
     Draft(DraftSaved),
+    AgentLog(AgentLog),
 }

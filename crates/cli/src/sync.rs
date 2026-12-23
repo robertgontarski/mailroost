@@ -1,5 +1,6 @@
 //! `sync`: progress on the error stream, a summary for each account on the output.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use mailroost_core::db::accounts;
@@ -18,75 +19,93 @@ const PROGRESS_STEP: u64 = 50;
 
 pub(crate) fn run(context: &mut Context<'_>, arguments: &SyncArgs) -> Result<Exit, Failure> {
     let request = Request::Sync {
+        account: arguments.account,
         limit: limit(arguments),
         allow_mass_delete: arguments.allow_mass_delete,
     };
     let mut daemon = Daemon::connect(context)?;
     daemon.send(&request)?;
     let mut exit = Exit::Success;
-    // why: the account whose run is under way, between its start and its outcome
-    let mut current: Option<(String, AccountKind, Shown)> = None;
+    // why: the accounts whose runs are under way, each between its start and its outcome
+    let mut running: BTreeMap<i64, Running> = BTreeMap::new();
     loop {
         let response = match daemon.receive() {
             Ok(response) => response,
             Err(error) => {
-                if let Some((_, _, shown)) = &current {
-                    shown.stopped(context.err);
+                for run in running.values() {
+                    run.shown.stopped(context.err, &run.label);
                 }
                 return Err(error);
             }
         };
         match response {
-            Response::SyncStarted(account) => {
+            Response::SyncStarted { account, several } => {
+                let number = account.number();
                 let name = terminal::line(&format!("{} on {}", account.login, account.host));
+                let label = label(number, several);
+                let suffix = if several {
+                    format!(" [{number}]")
+                } else {
+                    String::new()
+                };
                 // why: the synchronization goes on when nobody reads its progress
-                let _ = writeln!(context.err, "Synchronizing {name}");
-                current = Some((name, account.kind, Shown::default()));
+                let _ = writeln!(context.err, "Synchronizing {name}{suffix}");
+                let run = Running {
+                    name,
+                    label,
+                    kind: account.kind,
+                    shown: Shown::default(),
+                };
+                running.insert(number, run);
             }
-            Response::SyncWaiting => {
+            Response::SyncWaiting { account, several } => {
                 let _ = writeln!(
                     context.err,
-                    "  waiting for a synchronization that is under way"
+                    "  {}waiting for a synchronization that is under way",
+                    label(account, several)
                 );
             }
-            Response::SyncProgress(progress) => {
-                if let Some((_, _, shown)) = &mut current {
-                    shown.progress(context.err, progress);
+            Response::SyncProgress { account, progress } => {
+                if let Some(run) = running.get_mut(&account) {
+                    run.shown.progress(context.err, &run.label, progress);
                 }
             }
-            Response::SyncFinished(summary) => {
-                let Some((name, kind, _)) = current.take() else {
+            Response::SyncFinished { account, summary } => {
+                let Some(run) = running.remove(&account) else {
                     return Err(connection::unexpected());
                 };
                 exit = exit.worse(outcome(&summary));
-                if let Err(error) = print(context.out, &name, kind, &summary)
+                let chosen = arguments.account;
+                if let Err(error) = print(context.out, &run.name, run.kind, chosen, &summary)
                     && error.kind() != io::ErrorKind::BrokenPipe
                 {
                     return Err(error.into());
                 }
             }
-            Response::AccountFailed { failure, .. } => {
-                let Some((name, _, shown)) = current.take() else {
+            Response::AccountFailed { account, failure } => {
+                let Some(run) = running.remove(&account.number()) else {
                     return Err(connection::unexpected());
                 };
-                shown.stopped(context.err);
+                run.shown.stopped(context.err, &run.label);
                 if let Failure::Command {
                     exit: failed,
                     message,
                 } = failure.into()
                 {
-                    failure::report(context.err, &format!("{name}: {message}"));
+                    let (label, name) = (&run.label, &run.name);
+                    failure::report(context.err, &format!("{label}{name}: {message}"));
                     exit = exit.worse(failed);
                 }
             }
             Response::Done => {
                 // why: an account that was started and has no outcome was not synchronized
-                return match current {
-                    None => Ok(exit),
-                    Some(_) => Err(Failure::new(
+                return if running.is_empty() {
+                    Ok(exit)
+                } else {
+                    Err(Failure::new(
                         Exit::Failure,
                         "the synchronization was stopped before it finished",
-                    )),
+                    ))
                 };
             }
             _ => return Err(connection::unexpected()),
@@ -105,6 +124,24 @@ fn limit(arguments: &SyncArgs) -> Option<SyncLimit> {
     limit.map(SyncLimit::from)
 }
 
+/// The run of one account that is under way.
+struct Running {
+    name: String,
+    /// What each of its progress lines starts with.
+    label: String,
+    kind: AccountKind,
+    shown: Shown,
+}
+
+/// Empty for the only account of a run, whose lines need no telling apart.
+fn label(account: i64, several: bool) -> String {
+    if several {
+        format!("[{account}] ")
+    } else {
+        String::new()
+    }
+}
+
 /// What the progress lines of one account have said so far.
 #[derive(Default)]
 struct Shown {
@@ -114,7 +151,7 @@ struct Shown {
 }
 
 impl Shown {
-    fn progress(&mut self, err: &mut dyn Write, progress: Progress) {
+    fn progress(&mut self, err: &mut dyn Write, label: &str, progress: Progress) {
         let line = match progress {
             Progress::Listing { folder } => {
                 Some(format!("reading folder {}", terminal::line(&folder)))
@@ -136,15 +173,15 @@ impl Shown {
         if let Some(line) = line {
             self.reconnecting = line == "connecting again";
             // why: a failed write of a progress line must not stop the download
-            let _ = writeln!(err, "  {line}");
+            let _ = writeln!(err, "  {label}{line}");
         }
     }
 
-    fn stopped(&self, err: &mut dyn Write) {
+    fn stopped(&self, err: &mut dyn Write, label: &str) {
         if let Some((done, total)) = self.handled {
             let _ = writeln!(
                 err,
-                "  stopped after {done} of {total} queued messages; what was stored is kept"
+                "  {label}stopped after {done} of {total} queued messages; what was stored is kept"
             );
         }
     }
@@ -168,6 +205,7 @@ fn print(
     out: &mut dyn Write,
     name: &str,
     kind: AccountKind,
+    chosen: Option<i64>,
     summary: &SyncSummary,
 ) -> io::Result<()> {
     writeln!(
@@ -225,10 +263,16 @@ fn print(
             writeln!(out, "  folder {} {meaning}", terminal::line(folder))?;
         }
     }
-    held(out, kind, &summary.held)
+    held(out, kind, chosen, &summary.held)
 }
 
-fn held(out: &mut dyn Write, kind: AccountKind, held: &[Held]) -> io::Result<()> {
+/// `chosen` is the account the user named with `--account`.
+fn held(
+    out: &mut dyn Write,
+    kind: AccountKind,
+    chosen: Option<i64>,
+    held: &[Held],
+) -> io::Result<()> {
     if held.is_empty() {
         return Ok(());
     }
@@ -269,10 +313,15 @@ fn held(out: &mut dyn Write, kind: AccountKind, held: &[Held]) -> io::Result<()>
         )?;
     }
     if held.iter().any(|held| held.reason.can_be_allowed()) {
+        let (named, scope) = match chosen {
+            Some(number) => (format!(" --account {number}"), "that account"),
+            None => (String::new(), "every account"),
+        };
         writeln!(
             out,
-            "  To delete the local copies for good, run `mailroost sync --allow-mass-delete`. It \
-             applies to every folder of every account. Nothing changes on the server."
+            "  To delete the local copies for good, run `mailroost sync{named} \
+             --allow-mass-delete`. It applies to every folder of {scope}. Nothing changes on the \
+             server."
         )?;
     }
     Ok(())

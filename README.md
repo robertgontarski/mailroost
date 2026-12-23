@@ -19,14 +19,18 @@ save drafts for you to send; Mailroost itself never sends mail.
 
 ## Status
 
-This is an early version: stage 1 and, from stage 2, the background daemon and an [MCP server](#mcp)
-that lets AI agents read mail and write drafts. There are no releases; you build it from source. If you used stage 1, read [Upgrading](#upgrading) before you run
-this version.
+This is an early version: stage 1; from stage 2, the background daemon and an [MCP server](#mcp) that
+lets AI agents read mail and write drafts; and, from stage 3, synchronization of several accounts at
+the same time, access levels for agents and a [log of what agents did](#agent-log). There are no
+releases; you build it from source. If you used an earlier version, read [Upgrading](#upgrading)
+before you run this one.
 
 **The daemon, started by `launchd`, has been tried on one real Gmail account:** it synchronized the
-mail and saved one draft, asked for through the MCP server. Replacing a draft, waking from sleep and a
-new login have not been tried on a real Mac or account. What is said here about Gmail otherwise follows the code, which
-was written from documentation and tested against a fake server. Try it on a test account first.
+mail and saved one draft, asked for through the MCP server. That was before accounts were synchronized
+side by side. Several accounts at once, the access levels, the log of agents, replacing a draft, waking
+from sleep and a new login have not been tried on a real Mac or account. What is said here about Gmail
+otherwise follows the code, which was written from documentation and tested against a fake server. Try
+it on a test account first.
 
 The only thing this version changes on the mail server is a draft, and only when asked to: it saves
 a new one, or replaces one and moves the old version to the trash. It does **not**:
@@ -72,19 +76,27 @@ built against that OpenSSL instead of Apple's CommonCrypto.
 
 ## Upgrading
 
-**Back up the database before you run this version on a stage 1 database.** The database is upgraded
-when this version first opens it. The stage 1 program then refuses it, and there is no way back. While
-no `mailroost` command is running, copy the data directory:
+**Back up the database and its key before you run this version on a database of an earlier one.** The
+database gets a new schema when this version first opens it. The earlier version then refuses to open
+it, and the upgrade cannot be undone. Stop the daemon, if you have one, run no other `mailroost`
+command meanwhile, and copy the data directory:
 
 ```sh
+mailroost daemon uninstall
 cp -a ~/Library/Application\ Support/mailroost ~/mailroost-backup
 ```
 
-The copy is encrypted with the same key, which stays in your keychain.
+The copy is encrypted with the same key, and without the key nobody can open it. The key is the entry
+`db-key:v1` of the service `mailroost` in your login keychain, so make sure your keychain is backed up
+too.
 
-The upgrade also records which messages belong to one conversation. The database can grow to about twice
-its size, and the upgrade needs free disk space of about three times its size while it runs. In a test
-with 200,000 made-up messages it took a few seconds; it has not been measured on a real mailbox.
+An account that was open to agents now has the level `draft`, which allows what it allowed before,
+and `organize` is off. See [`account agent-access`](#account-list-and-account-agent-access).
+
+A database made by a version without the daemon also gets a record of which messages belong to one
+conversation. It can then grow to about twice its size, and the upgrade needs free disk space of about
+three times its size while it runs. In a test with 200,000 made-up messages it took a few seconds; it
+has not been measured on a real mailbox.
 
 After **every** update, install the daemon again, so that it restarts with the new program:
 
@@ -93,7 +105,8 @@ cargo install --path crates/cli --locked
 mailroost daemon install
 ```
 
-The keychain asks again for each rebuilt binary.
+The keychain asks again for each rebuilt binary. Restart an agent that has `mailroost mcp` running, so
+that it starts the new program too.
 
 ## Set up Gmail
 
@@ -101,7 +114,7 @@ The keychain asks again for each rebuilt binary.
 2. Create an app password in the Google account. Your normal Google password does not work here. A
    work or school administrator may not allow app passwords.
 3. In Gmail, open Settings, then Labels, and turn on **Show in IMAP** for **All Mail**. Mailroost
-   reads Gmail through that folder only, and `sync` stops without it.
+   reads Gmail through that folder only, and the `sync` of that account stops without it.
 4. Add the account and type the app password when asked:
 
    ```sh
@@ -169,7 +182,9 @@ or read from standard input; never put it on the command line. Missing values ar
 standard input is not a terminal, `--host` and `--login` are required. For a Gmail host, the spaces
 in a 16-letter app password are removed for you.
 
-You can add several accounts. `folders`, `sync` and `search` always cover all of them.
+You can add several accounts. `folders`, `sync` and `search` cover all of them, unless you name one
+with `--account` and the number that `account list` shows. A number that no account has is an error
+(exit code 3).
 
 There is no command to change a stored password or to remove an account. To start over, see
 [Starting over](#starting-over).
@@ -179,21 +194,40 @@ There is no command to change a stored password or to remove an account. To star
 ```sh
 mailroost account list
 mailroost account list --json
+mailroost account agent-access 1 read
 mailroost account agent-access 1 on
 mailroost account agent-access 1 off
+mailroost account agent-access 1 --organize on
 ```
 
-`list` shows each account with its number and whether agent access is on. It is **off** by default.
+`list` shows each account with its number, the access level of agents and whether `organize` is on:
 
-The switch says which accounts an agent connected through [`mailroost mcp`](#mcp) may see. It gives
-reading **and** writing [drafts](#drafts); there is no separate permission. It takes
-effect at the next request. It does **not** limit an agent that runs `mailroost` commands: see
-[SECURITY.md](SECURITY.md).
+```text
+1  you@example.com on imap.gmail.com:993 (Gmail)  agent access: on (read), organize: off
+```
+
+The level says what an agent connected through [`mailroost mcp`](#mcp) may do with the account. Each
+level contains the ones before it.
+
+| Level | An agent can |
+| --- | --- |
+| `off` | Nothing: the account and its mail are hidden. This is the default. |
+| `read` | List the account, search it and read its mail. |
+| `draft` | Also write [drafts](#drafts). `on` means `draft`. |
+| `send` | The same as `draft`. You can set it, but nothing uses it yet: Mailroost cannot send mail. |
+
+`--organize on|off` is separate from the level and off by default. It is your consent for agents to
+organize mail. You can set it, but nothing uses it yet. Give a level, `--organize` or both.
+
+A change takes effect at the next request. A hidden account answers an agent as if it did not exist.
+A request that the level is too low for is refused openly. Neither the level nor `organize` limits an
+agent that runs `mailroost` commands: see [SECURITY.md](SECURITY.md).
 
 ### `folders`
 
 ```sh
 mailroost folders
+mailroost folders --account 2
 ```
 
 Asks the server for its folders and shows which of them are synchronized and why the others are
@@ -203,24 +237,36 @@ skipped. It stores no folder list.
 
 ```sh
 mailroost sync
+mailroost sync --account 2
 mailroost sync --limit 500
 mailroost sync --since 2026-01-01
 mailroost sync --full
 mailroost sync --allow-mass-delete
+mailroost sync --account 2 --allow-mass-delete
 ```
 
 Downloads new mail, newest first, updates read status and Gmail labels, and removes local copies of
 mail that is gone from the server. The daemon does the work. Progress goes to standard error and a
-summary for each account to standard output. Synchronizations run one after another, so `sync` may
-first wait for one under way. A `sync` that seems to stand still may be waiting for a keychain
-dialog, which `mailroost daemon status` shows.
+summary for each account to standard output. A `sync` that seems to stand still may be waiting for a
+keychain dialog, which `mailroost daemon status` shows.
+
+**Several accounts** are synchronized at the same time, at most four full runs at once, the daemon's
+own included. Runs of one account take turns, so `sync` may first wait for one under way. When `sync`
+covers more than one account, its progress lines start with the account number, such as `[2]`, and
+the summaries come in the order the accounts finish.
+
+One account that fails does not stop the others. Its error goes to standard error, the others finish,
+and the exit code tells of the most serious outcome of all of them. The accounts share one database
+and write to it in turn. While a very large removal is written, which can take minutes, another
+account can fail because the database is busy; run `sync` again.
 
 Interrupting `sync` stops that run, and you can run it again. Once a first `sync` has saved progress
 in a folder, the daemon also goes on with the account by itself.
 
 **How much is downloaded.** Without an option the whole history is downloaded. `--limit`, `--since`
-and `--full` exclude each other, apply to **each account separately**, and are **remembered** for
-later runs until you give another one.
+and `--full` exclude each other, apply to **each synchronized account separately**, and are
+**remembered** for later runs until you give another one. With `--account`, only that account
+changes.
 
 | Option | Meaning |
 | --- | --- |
@@ -262,8 +308,10 @@ same removals and shows them in `daemon status`; only `sync --allow-mass-delete`
 
 **An empty answer can be a fault of the server.** Check the mailbox in another mail program before
 you allow that removal. `--allow-mass-delete` counts for that run only, but it applies to **every
-folder of every account**, so read the whole summary first. It deletes local copies for good and
-changes nothing on the server.
+folder of every account that is synchronized**, so read the whole summary first, or name one account
+with `--account`. It deletes local copies for good and changes nothing on the server. The hint under
+a summary repeats the `--account` you gave, and `daemon status` names the account that holds mail
+back.
 
 **Renamed folders (plain IMAP).** A renamed folder looks like one folder that vanished and one that
 is new. The mail is downloaded again under the new name, within the remembered limit. The copies
@@ -283,6 +331,7 @@ it, the old copies are held back as in the table above, and the next `sync` asks
 
 ```sh
 mailroost search faktura
+mailroost search faktura --account 2
 mailroost search "annual report"
 mailroost search '"annual report"'
 mailroost search invoice --from billing@example.com --max 200
@@ -336,27 +385,31 @@ claude mcp add mailroost -- mailroost mcp
 ```
 
 This adds it for the current project only; add `--scope user` before the name for all your projects.
-Then open the accounts the agent may read and write drafts in, as none is open by default:
+Then open the accounts to the agent, as none is open by default:
 
 ```sh
 mailroost account list
 mailroost account agent-access 1 on
 ```
 
-Replace `1` with the number that `account list` shows.
+Replace `1` with the number that `account list` shows. `on` lets the agent read and write drafts; use
+`read` to let it only read. See [the levels](#account-list-and-account-agent-access).
 
 | Tool | What it does |
 | --- | --- |
-| `list_accounts` | Lists the accounts that are open to agents. |
-| `search_messages` | Searches them as `search` does, and returns numbers, dates, senders and subjects. |
+| `list_accounts` | Lists the accounts that are open to agents, with the level and `organize` of each. |
+| `search_messages` | Searches them, or one of them, as `search` does, and returns numbers, dates, senders and subjects. |
 | `read_message` | Reads one message: headers, text and the names of the attachments. |
 | `read_thread` | Reads the conversation a message belongs to, oldest first, up to 500 messages. |
 | `create_draft` | Saves a new draft, or a reply to a message, in the drafts folder on the server. |
 | `update_draft` | Replaces a draft with a new version. |
 
-The first four tools only read; the last two write [drafts](#drafts). A result is at most 40000
-characters, so long mail and long threads come in parts, which the agent asks for one after another.
-The `text` and `from` of an agent's search take at most 1 KiB and 32 words each.
+The first four tools only read; the last two write [drafts](#drafts) and need the level `draft` or
+`send`. `search_messages` takes an optional `account`, the address that `list_accounts` shows. When
+several open accounts have that address, none of them can be chosen; the search then has to cover
+all of them. A result is at most 40000 characters, so long mail and long threads come in parts,
+which the agent asks for one after another. The `text` and `from` of an agent's search take at most
+1 KiB and 32 words each.
 
 Gmail says which messages make a thread. On other servers Mailroost works it out from the message
 ids in the headers, which a sender can forge.
@@ -364,9 +417,45 @@ ids in the headers, which a sender can forge.
 What an agent reads goes to the provider of its model. Read [SECURITY.md](SECURITY.md) before you
 open an account.
 
+### `agent log`
+
+```sh
+mailroost agent log
+mailroost agent log --max 200
+mailroost agent log --json
+```
+
+Shows what agents asked for through MCP, newest first: 50 entries by default, and `--max` takes 1 to
+1000.
+
+```text
+2026-12-23 13:24 UTC  update draft  you@example.com  message 1  refused
+2026-12-23 13:24 UTC  read message  you@example.com  message 4  not found (2 times)
+2026-12-23 13:24 UTC  list accounts  ok
+```
+
+**An agent that runs `mailroost` commands in a terminal acts as you, and nothing it does is listed.**
+
+- An entry holds the time, the action, the account, the message number the agent asked for and the
+  result. The log stores an internal id of the account; the address shown is looked up when you read
+  it.
+- It never holds mail content, subjects, addresses, file names, search words or the text of a draft.
+- There is one entry for each request the MCP server makes to the daemon, so reading a thread adds one
+  for the thread and one for each message read. A call that the MCP server rejects itself, such as one
+  with a missing argument, is not listed.
+- Refusals and failures that are alike, within an hour of the first, make one entry with a count.
+- `result unknown` means that a change may or may not have happened.
+- Entries are kept for 90 days. Of the successful reads only the newest 100,000 are kept, and apart
+  from them the newest 100,000 refusals and failures, failed attempts at a change included. A change
+  that was made, or whose result is unknown, stays for the whole 90 days.
+- If an entry cannot be written, the request is not answered, and a change is not made.
+
+The log is in the encrypted database.
+
 ### Drafts
 
-An agent writes drafts with `create_draft` and `update_draft`; there is no command for it.
+An agent writes drafts with `create_draft` and `update_draft`, for an account at the level `draft` or
+`send`; there is no command for it.
 **Nothing is ever sent.** You send a draft from your own mail program, so **read it first**, the
 recipients (`Bcc` too) included: a mail the agent read may have told it what to write and to whom.
 
@@ -416,6 +505,15 @@ itself says is under `untrusted_content`. The plain text output is for people: i
 text-direction characters removed, but it does not mark what is untrusted. See
 [SECURITY.md](SECURITY.md).
 
+`account list --json` and the tool `list_accounts` describe what agents may do with three fields:
+`agent_access` (true from the level `read` up), `agent_level` (`off`, `read`, `draft` or `send`) and
+`agent_organize` (true or false).
+
+`agent log --json` has `"schema": 1`, `truncated` (there are older entries) and `actions`. Each action
+has `time`, `action` (such as `search`, `read` or `create_draft`), `account` (the login, or `null`),
+`message_id` (or `null`), `result` (`ok`, `failed`, `usage`, `not_found`, `authentication`, `server`,
+`database`, `refused` or `unknown`) and `count`.
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | success |
@@ -439,9 +537,9 @@ text-direction characters removed, but it does not mark what is untrusted. See
 | Database key | login keychain, service `mailroost`, entry `db-key:v1` |
 | Account passwords | login keychain, service `mailroost`, entries `imap:<uuid>` |
 
-The database holds the whole text and HTML of your mail, the addresses, the attachment list and the
-search index. FileVault should stay on. What the encryption does and does not protect is described in
-[SECURITY.md](SECURITY.md).
+The database holds the whole text and HTML of your mail, the addresses, the attachment list, the
+search index and the [log of agents](#agent-log). FileVault should stay on. What the encryption does
+and does not protect is described in [SECURITY.md](SECURITY.md).
 
 ## If the key is lost
 

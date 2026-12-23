@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 use super::DbError;
 use super::messages::MessageId;
-use super::values::{expect_one, row_id, text_enum};
+use super::values::{expect_one, int_enum, row_id, text_enum};
 use crate::secret_store::AccountId;
 
 row_id!(AccountRowId);
@@ -21,6 +21,23 @@ pub enum AccountKind {
 text_enum!(AccountKind {
     Gmail => "gmail",
     Imap => "imap",
+});
+
+/// What agents may do with an account. Each level contains the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentLevel {
+    /// The account and its mail are hidden from agents.
+    None,
+    Read,
+    Draft,
+    Send,
+}
+
+int_enum!(AgentLevel {
+    None => 0,
+    Read => 1,
+    Draft => 2,
+    Send => 3,
 });
 
 /// How much of the history the account keeps in sync.
@@ -107,8 +124,10 @@ pub struct Account {
     pub port: NonZeroU16,
     pub login: String,
     pub limit: SyncLimit,
-    /// Whether agents may see the account and its mail; off for a new account.
-    pub agent_access: bool,
+    /// [`AgentLevel::None`] for a new account.
+    pub agent_level: AgentLevel,
+    /// Whether agents may organize the mail, whatever the level; off for a new account.
+    pub agent_organize: bool,
 }
 
 pub fn insert(connection: &Connection, account: &NewAccount) -> Result<AccountRowId, DbError> {
@@ -135,7 +154,7 @@ pub fn insert(connection: &Connection, account: &NewAccount) -> Result<AccountRo
 pub fn list(connection: &Connection) -> Result<Vec<Account>, DbError> {
     let mut statement = connection.prepare_cached(
         "SELECT id, uuid, kind, host, port, login, sync_limit_count, sync_limit_since,
-                agent_access
+                agent_level, agent_organize
            FROM account
           ORDER BY id",
     )?;
@@ -156,7 +175,7 @@ pub fn find(
 ) -> Result<Option<Account>, DbError> {
     let mut statement = connection.prepare_cached(
         "SELECT id, uuid, kind, host, port, login, sync_limit_count, sync_limit_since,
-                agent_access
+                agent_level, agent_organize
            FROM account
           WHERE host = ?1 AND port = ?2 AND login = ?3",
     )?;
@@ -178,15 +197,21 @@ pub fn set_sync_limit(
     expect_one(changed)
 }
 
-/// [`DbError::RowMissing`] when there is no such account.
-pub fn set_agent_access(
+/// `None` leaves that setting as it is. [`DbError::RowMissing`] when there is no such account.
+pub fn set_agent_permissions(
     connection: &Connection,
     account: AccountRowId,
-    allowed: bool,
+    level: Option<AgentLevel>,
+    organize: Option<bool>,
 ) -> Result<(), DbError> {
     let changed = connection
-        .prepare_cached("UPDATE account SET agent_access = ?2 WHERE id = ?1")?
-        .execute(params![account, allowed])?;
+        .prepare_cached(
+            "UPDATE account
+                SET agent_level = COALESCE(?2, agent_level),
+                    agent_organize = COALESCE(?3, agent_organize)
+              WHERE id = ?1",
+        )?
+        .execute(params![account, level, organize])?;
     expect_one(changed)
 }
 
@@ -230,6 +255,7 @@ fn from_row(row: &Row<'_>) -> Result<Account, DbError> {
         port: row.get(4)?,
         login: row.get(5)?,
         limit,
-        agent_access: row.get(8)?,
+        agent_level: row.get(8)?,
+        agent_organize: row.get(9)?,
     })
 }
