@@ -1,0 +1,24 @@
+[package]
+name = "mailroost-mcp"
+description = "MCP server of Mailroost, a client of its daemon in the agent role"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mailroost-daemon = { path = "../daemon" }
+# why: without `macros`, which would add a crate; the handler is written by hand
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "rt", "time"] }
+
+[dev-dependencies]
+mailroost-core = { path = "../core" }
+mailroost-testkit = { path = "../testkit" }
+tempfile = { workspace = true }

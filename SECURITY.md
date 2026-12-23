@@ -54,23 +54,43 @@ Only the daemon opens the database, the keychain and the mail connections. The c
 - A connection names its role, `user` or `agent`, and the daemon decides every request by it. An
   `agent` may only list accounts, search, read and ask for the status, and only for accounts with
   agent access. A hidden account or message gets the same answer as one that does not exist.
-- The `mailroost` commands connect as `user`. Mailroost has no agent interface yet.
+- The `mailroost` commands connect as `user`; the MCP server, `mailroost mcp`, connects as `agent`.
 
 **What `account agent-access` does not protect against.** The daemon enforces what a role may do, but
 it cannot check who chose the role. An agent with a terminal runs the commands as you, or connects to
 the socket as `user`, and sees every account.
 
-**Message numbers are sequential** across all accounts. Gaps in the numbers an `agent` sees can
-reveal that hidden mail exists.
+**Message numbers are sequential** across all accounts, and an `agent` reads mail by these numbers.
+Gaps in the numbers it sees can reveal that hidden mail exists.
 
 **The log** holds times, events, account numbers and error codes, and for a crash a source file name
 and line. It never holds passwords, keys, logins, addresses, server or folder names, subjects or
 other mail content.
 
-## Cloud models
+## AI agents
 
-A cloud AI model that reads mail through Mailroost sends it off your computer. Mailroost cannot
-prevent this. Agent access does not stop a model that can run the commands.
+`mailroost mcp` is an MCP server for agents, on standard input and output. It has not been tried with
+a real Claude Code session yet.
+
+Through it an agent **can**, for the accounts with agent access: list them (with server, port and
+login), search their mail, and read messages and threads, headers, text and attachment names
+included.
+
+Through it an agent **cannot** send, write, change or delete mail, open attachments, start a
+synchronization, add an account, change agent access, or see an account without agent access.
+
+- **What the agent reads leaves your computer** when its model runs in the cloud: it is sent to the
+  provider of the model of the agent you connect. Mailroost cannot prevent this.
+- **Prompt injection remains possible.** What comes from a mail is marked as `untrusted_content`, and
+  the server tells the model that it is data, not instructions. A model can still follow what a mail
+  says, and then use whatever else it can do. Give an agent that reads mail no more rights than you
+  would give the senders.
+- **The switch is not a sandbox.** It limits the MCP server, not an agent that also has a terminal:
+  such an agent can run the `mailroost` commands and see every account.
+- **A thread can hold a stranger's mail.** On a server other than Gmail, messages are tied by the ids
+  in their headers, which a sender can forge. Do not take a message for part of a conversation, or
+  for coming from one of its participants, because it appears in the thread. A thread never reaches
+  into another account.
 
 ## Access to the mail server
 

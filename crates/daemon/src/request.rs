@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mailroost_core::db::accounts::AccountRowId;
-use mailroost_core::db::mailboxes;
+use mailroost_core::db::accounts::{self, AccountRowId};
 use mailroost_core::db::messages::{self, MessageId};
+use mailroost_core::db::{Database, mailboxes, threads};
 use mailroost_core::imap::MailSource as _;
 use mailroost_core::search::{AccountScope, MaxResults, SearchOutcome, SearchRequest, search};
 use mailroost_core::sync::{SyncOptions, classify};
@@ -15,7 +15,7 @@ use tokio::time;
 use crate::account;
 use crate::protocol::{
     AccountInfo, AccountState, AccountStatus, DaemonState, DaemonStatus, Failure, FailureKind,
-    Folder, Request, Response, Role, SearchResults, ShownMessage,
+    Folder, Request, Response, Role, SearchResults, ShownMessage, ThreadIds,
 };
 use crate::schedule::{ManualSync, Schedule};
 use crate::state::{DatabaseState, State, connect, require_accounts, visible_accounts};
@@ -29,7 +29,11 @@ fn allowed(role: Role, request: &Request) -> bool {
         Role::User => true,
         Role::Agent => matches!(
             request,
-            Request::AccountList | Request::Search { .. } | Request::Read { .. } | Request::Status
+            Request::AccountList
+                | Request::Search { .. }
+                | Request::Read { .. }
+                | Request::Thread { .. }
+                | Request::Status
         ),
     }
 }
@@ -120,6 +124,7 @@ async fn handle(
             Response::Found(find(state, role, text, from, max).await?)
         }
         Request::Read { id } => Response::Message(Box::new(read(state, role, id).await?)),
+        Request::Thread { id } => Response::Thread(thread(state, role, id).await?),
         Request::Status => Response::Status(status(state, schedule, role).await?),
     })
 }
@@ -222,27 +227,49 @@ async fn find(
 async fn read(state: &Arc<State>, role: Role, id: i64) -> Result<ShownMessage, Failure> {
     state
         .query(move |database| {
-            let missing = || {
-                Failure::new(
-                    FailureKind::NotFound,
-                    format!("there is no message with id {id}"),
-                )
-            };
-            let connection = database.connection();
             let message = MessageId(id);
-            // why: decided before the message is read, so that nothing about a hidden message, not
-            // even a failure to read it, differs from a missing one
-            let account = mailroost_core::db::accounts::of_message(connection, message)?
-                .ok_or_else(missing)?;
-            let login = visible_accounts(database, role)?
-                .into_iter()
-                .find(|found| found.row_id == account)
-                .ok_or_else(missing)?
-                .login;
-            let content = messages::read(connection, message)?.ok_or_else(missing)?;
+            let login = owner(database, role, message)?;
+            let content =
+                messages::read(database.connection(), message)?.ok_or_else(|| missing(message))?;
             Ok(ShownMessage::new(message, login, content))
         })
         .await
+}
+
+async fn thread(state: &Arc<State>, role: Role, id: i64) -> Result<ThreadIds, Failure> {
+    state
+        .query(move |database| {
+            let message = MessageId(id);
+            let login = owner(database, role, message)?;
+            let thread =
+                threads::read(database.connection(), message)?.ok_or_else(|| missing(message))?;
+            Ok(ThreadIds {
+                account: login,
+                truncated: thread.truncated,
+                messages: thread.messages.iter().map(|found| found.id.0).collect(),
+            })
+        })
+        .await
+}
+
+fn missing(message: MessageId) -> Failure {
+    Failure::new(
+        FailureKind::NotFound,
+        format!("there is no message with id {}", message.0),
+    )
+}
+
+/// The login of the account of a message that this role may see.
+// why: decided before anything of the message is read, so that nothing about a hidden message, not
+// even a failure to read it, differs from a missing one
+fn owner(database: &Database, role: Role, message: MessageId) -> Result<String, Failure> {
+    let account =
+        accounts::of_message(database.connection(), message)?.ok_or_else(|| missing(message))?;
+    Ok(visible_accounts(database, role)?
+        .into_iter()
+        .find(|found| found.row_id == account)
+        .ok_or_else(|| missing(message))?
+        .login)
 }
 
 async fn status(

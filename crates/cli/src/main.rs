@@ -77,7 +77,8 @@ fn main() -> ExitCode {
     let context = Context {
         data_dir: &home.join("Library/Application Support/mailroost"),
         input: &mut StandardInput,
-        out: &mut io::stdout().lock(),
+        // why: not locked, as the MCP server writes to it from other threads
+        out: &mut io::stdout(),
         err: &mut io::stderr(),
         daemon: Some(DaemonHost {
             home,

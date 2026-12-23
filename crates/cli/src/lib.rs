@@ -10,6 +10,7 @@ mod connection;
 mod daemon;
 mod failure;
 mod folders;
+mod mcp;
 mod output;
 mod read;
 mod search;
@@ -159,6 +160,7 @@ where
         Command::Search(arguments) => search::run(&mut context, &arguments),
         Command::Read(arguments) => read::run(&mut context, &arguments),
         Command::Daemon { command } => daemon::run(&mut context, &command),
+        Command::Mcp => mcp::run(&context),
     };
     let result = result.and_then(|exit| {
         context.out.flush()?;
@@ -194,9 +196,11 @@ fn usage(args: &[OsString], error: &clap::Error, context: &mut Context<'_>) -> E
     }
     // why: clap repeats what it does not understand, and after `account` that can be a password
     let subcommand = args.iter().enumerate().skip(1).find(|(_, argument)| {
-        ["account", "folders", "sync", "search", "read", "daemon"]
-            .iter()
-            .any(|name| argument.as_os_str() == *name)
+        [
+            "account", "folders", "sync", "search", "read", "daemon", "mcp",
+        ]
+        .iter()
+        .any(|name| argument.as_os_str() == *name)
     });
     let text = match subcommand {
         Some((index, name)) if name == "account" => {

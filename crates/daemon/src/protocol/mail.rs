@@ -2,13 +2,18 @@
 //! under `untrusted_content`; the order of the fields is the order in the output.
 
 use mailroost_core::db::messages::{Address, AddressRole, Message, MessageId};
-use mailroost_core::search::{Hit, Results};
+use mailroost_core::search::{Hit, MaxResults, Results};
 use serde::{Deserialize, Serialize};
 
 use super::json_date;
 
 /// The number agents check before they read the rest.
 pub const SCHEMA: u32 = 1;
+
+/// The most results a search can be asked for.
+pub const MAX_RESULTS: u32 = MaxResults::LARGEST;
+/// The results of a search that names no number.
+pub const DEFAULT_RESULTS: u32 = 50;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResults {
@@ -53,6 +58,17 @@ pub enum BodyState {
     Complete,
     Partial,
     NotDownloaded,
+}
+
+/// The messages of one thread, by number; [`super::Request::Read`] reads each of them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadIds {
+    /// The login of the account.
+    pub account: String,
+    /// The thread holds more messages than are listed.
+    pub truncated: bool,
+    /// Oldest first.
+    pub messages: Vec<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

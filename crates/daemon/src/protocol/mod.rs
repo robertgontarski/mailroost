@@ -16,6 +16,7 @@ mod failure;
 mod mail;
 mod status;
 mod sync;
+mod text;
 pub mod wire;
 
 use std::num::NonZeroU16;
@@ -27,14 +28,15 @@ pub use account::{AccountInfo, AccountKind, Folder, FolderRole, Password, SkipRe
 pub use date::json_date;
 pub use failure::{Failure, FailureKind};
 pub use mail::{
-    BodyState, File, FoundContent, FoundMessage, MessageContent, Person, SCHEMA, SearchResults,
-    ShownMessage,
+    BodyState, DEFAULT_RESULTS, File, FoundContent, FoundMessage, MAX_RESULTS, MessageContent,
+    Person, SCHEMA, SearchResults, ShownMessage, ThreadIds,
 };
 pub use status::{AccountState, AccountStatus, DaemonState, DaemonStatus};
 pub use sync::{Held, HoldReason, Progress, SyncLimit, SyncSummary};
+pub use text::{escape_json, fakes_output};
 
 /// Changes with every change of the messages that an older program would not understand.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const SOCKET_FILE: &str = "daemon.sock";
 
@@ -95,6 +97,10 @@ pub enum Request {
     Read {
         id: i64,
     },
+    /// The thread of a message: answered by [`Response::Thread`].
+    Thread {
+        id: i64,
+    },
     Status,
 }
 
@@ -125,5 +131,6 @@ pub enum Response {
     SyncFinished(SyncSummary),
     Found(SearchResults),
     Message(Box<ShownMessage>),
+    Thread(ThreadIds),
     Status(DaemonStatus),
 }

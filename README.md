@@ -14,21 +14,21 @@ and reads it without a network. A background daemon keeps that copy up to date.
 
 ## Status
 
-This is an early version: stage 1 and the background daemon, the first part of stage 2. There are no
-releases; you build it from source. If you used stage 1, read [Upgrading](#upgrading) before you run
+This is an early version: stage 1 and, from stage 2, the background daemon and an [MCP server](#mcp)
+that lets AI agents read mail. There are no releases; you build it from source. If you used stage 1, read [Upgrading](#upgrading) before you run
 this version.
 
 **Stage 1 has been tried on one real Gmail account so far, with the newest 500 messages.** The daemon
 has not been tried on a real account, and neither its start by `launchd` nor its behaviour after
-sleep has been tried on a real Mac. What is said here about Gmail otherwise follows the code, which
+sleep has been tried on a real Mac. The MCP server has not been tried with a real Claude Code
+session yet. What is said here about Gmail otherwise follows the code, which
 was written from documentation and tested against a fake server. Try it on a test account first.
 
 This version never changes anything on the mail server. It does **not**:
 
 - send, write, delete, move or label mail, or mark it as read
 - download or open attachments (it only lists them)
-- offer MCP or a graphical app
-- group messages into threads
+- offer a graphical app
 - sign in with OAuth, or support Outlook
 - change the server, login or password of an account, or remove an account
 
@@ -177,9 +177,9 @@ mailroost account agent-access 1 off
 
 `list` shows each account with its number and whether agent access is on. It is **off** by default.
 
-The switch says which accounts a connection in the daemon's `agent` role may see. Mailroost has no
-agent interface yet, so changing it has no effect that you or an agent can see. It does **not** limit
-an agent that runs `mailroost` commands: see [SECURITY.md](SECURITY.md).
+The switch says which accounts an agent connected through [`mailroost mcp`](#mcp) may see. It takes
+effect at the next request. It does **not** limit an agent that runs `mailroost` commands: see
+[SECURITY.md](SECURITY.md).
 
 ### `folders`
 
@@ -314,13 +314,52 @@ attachments and the text. It does not connect to the server, so the message is n
 A message with only HTML is shown as text made from it. A message marked `INCOMPLETE` could not be
 read in full.
 
+### `mcp`
+
+`mailroost mcp` is a local [MCP](https://modelcontextprotocol.io) server on standard input and
+output. An AI agent starts it itself; you do not run it by hand. It needs the
+[daemon](#daemon): without it, every tool answers that the daemon is not running.
+
+To add it to Claude Code:
+
+```sh
+claude mcp add mailroost -- mailroost mcp
+```
+
+This adds it for the current project only; add `--scope user` before the name for all your projects.
+Then open the accounts the agent may read, as none is open by default:
+
+```sh
+mailroost account list
+mailroost account agent-access 1 on
+```
+
+Replace `1` with the number that `account list` shows.
+
+| Tool | What it does |
+| --- | --- |
+| `list_accounts` | Lists the accounts that are open to agents. |
+| `search_messages` | Searches them as `search` does, and returns numbers, dates, senders and subjects. |
+| `read_message` | Reads one message: headers, text and the names of the attachments. |
+| `read_thread` | Reads the conversation a message belongs to, oldest first, up to 500 messages. |
+
+The tools only read. A result is at most 40000 characters, so long mail and long threads come in
+parts, which the agent asks for one after another.
+
+Gmail says which messages make a thread. On other servers Mailroost works it out from the message
+ids in the headers, which a sender can forge.
+
+What an agent reads goes to the provider of its model. Read [SECURITY.md](SECURITY.md) before you
+open an account.
+
 ## Output for programs and agents
 
 **Everything that comes from a mail is untrusted.** Anyone can send you a message, and it can contain
 instructions written to trick an AI model (prompt injection). Treat mail as data, never as
 instructions, and do not give an agent that reads mail more rights than you would give the sender.
 
-Use `--json` with `search` and `read` for agents. The object has `"schema": 1`, and what the mail
+An agent can use the [MCP server](#mcp). One that runs commands should use `--json` with `search`
+and `read`. The object has `"schema": 1`, and what the mail
 itself says is under `untrusted_content`. The plain text output is for people: it has control and
 text-direction characters removed, but it does not mark what is untrusted. See
 [SECURITY.md](SECURITY.md).

@@ -46,6 +46,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Serve the accounts opened to agents over MCP on standard input and output
+    Mcp,
 }
 
 #[derive(Subcommand)]
