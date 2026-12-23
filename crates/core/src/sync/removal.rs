@@ -124,15 +124,22 @@ fn folder(
     let mut old = Positions::new();
     let mut here = BTreeSet::new();
     for (position, id) in positions(&transaction, mailbox)? {
-        here.insert(id);
         if position.uidvalidity != snapshot.uidvalidity {
+            here.insert(id);
             old.push((position, id));
             continue;
         }
+        let uid = position.uid;
+        let listed = snapshot.listed.contains(&uid);
+        // why: a quick pass inside this run stores mail that arrived after the list was taken;
+        // counted, it would make a loss look smaller than it is
+        if !listed && !snapshot.stored.contains(&uid) {
+            continue;
+        }
+        here.insert(id);
         current += 1;
         // why: only what was stored when the list was taken can be told as gone by that list
-        let uid = position.uid;
-        if snapshot.stored.contains(&uid) && !snapshot.listed.contains(&uid) {
+        if !listed {
             missing.push((position, id));
         }
     }
@@ -140,6 +147,10 @@ fn folder(
     if removal.gmail {
         for &(vanished, _) in &removal.planned.vanished {
             for (position, id) in positions(&transaction, vanished)? {
+                // why: the folder list cannot tell that mail stored after it was read is gone
+                if !removal.planned.vanished_positions.contains(&position) {
+                    continue;
+                }
                 here.insert(id);
                 old.push((position, id));
             }
@@ -193,10 +204,12 @@ fn folder(
     }
     remove(&transaction, &removed, &doomed)?;
     if snapshot.complete && !snapshot.listed.is_empty() {
-        let gone: Vec<MailboxUid> = queue::dates(&transaction, mailbox, snapshot.uidvalidity)?
-            .into_keys()
-            .filter(|uid| !snapshot.listed.contains(uid))
-            .map(|uid| MailboxUid {
+        // why: a quick pass inside this run queues or gives up mail that arrived after the list
+        // was taken; `highest_uid` may have passed it, so its row is all that remembers it
+        let gone: Vec<MailboxUid> = snapshot
+            .queued
+            .difference(&snapshot.listed)
+            .map(|&uid| MailboxUid {
                 mailbox,
                 uidvalidity: snapshot.uidvalidity,
                 uid,
@@ -245,6 +258,17 @@ fn vanished_folders(
         let here = positions(&transaction, *mailbox)?;
         // why: Gmail mail leaves such a folder only when it is found again or removed above
         if removal.gmail && !here.is_empty() {
+            continue;
+        }
+        // why: the folder is back and a quick pass stored, gave up or queued mail there; planning
+        // emptied its queue, so any row in it is from such a pass, and the next run looks again
+        let arrived = here
+            .iter()
+            .any(|(position, _)| !planned.vanished_positions.contains(position));
+        if arrived
+            || queue::folder_count(&transaction, *mailbox, QueueState::Pending)? > 0
+            || queue::folder_count(&transaction, *mailbox, QueueState::Failed)? > 0
+        {
             continue;
         }
         folders.push((*mailbox, name, here.len()));

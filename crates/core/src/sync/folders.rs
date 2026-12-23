@@ -2,7 +2,9 @@
 
 use crate::db::accounts::AccountKind;
 use crate::db::mailboxes::{MailboxListing, MailboxRole};
-use crate::imap::{ListedMailbox, MailboxAttribute, MailboxName};
+use crate::imap::{
+    ListedMailbox, MailboxAttribute, MailboxName, USUAL_TRASH, is_one_of, usual_leaf,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
@@ -100,14 +102,10 @@ fn role_of(attribute: &MailboxAttribute) -> Option<MailboxRole> {
 }
 
 fn usual_name(name: &str, delimiter: Option<&str>) -> Option<MailboxRole> {
-    let leaf = delimiter
-        .and_then(|delimiter| name.split_once(delimiter))
-        .filter(|(parent, _)| parent.eq_ignore_ascii_case("INBOX"))
-        .map_or(name, |(_, leaf)| leaf);
-    let is = |wanted: &str| leaf.eq_ignore_ascii_case(wanted);
-    if is("Junk") || is("Spam") {
+    let leaf = usual_leaf(name, delimiter);
+    if is_one_of(leaf, &["Junk", "Spam"]) {
         Some(MailboxRole::Junk)
-    } else if is("Trash") || is("Kosz") {
+    } else if is_one_of(leaf, &USUAL_TRASH) {
         Some(MailboxRole::Trash)
     } else {
         None

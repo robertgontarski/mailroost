@@ -71,6 +71,7 @@ fn mailroost_never_logs_or_reports_the_password_or_mail_content_even_when_parsin
     let synced = mailroost.command(&["sync"]);
     let missing = mailroost.command(&["read", "999"]);
     let listed = mailroost.command(&["folders"]).ok();
+    mailroost.settle(&server);
     server.inject(Fault::new("LOGIN", Action::Bye(None)));
     let dropped = mailroost.command(&["sync"]);
 

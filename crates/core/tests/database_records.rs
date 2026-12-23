@@ -86,6 +86,7 @@ fn accounts_and_folders_come_back_unchanged_after_reopening() {
                 port: gmail.port,
                 login: gmail.login,
                 limit: SyncLimit::Newest(number(500)),
+                agent_access: false,
             },
             Account {
                 row_id: other_id,
@@ -95,6 +96,7 @@ fn accounts_and_folders_come_back_unchanged_after_reopening() {
                 port: other.port,
                 login: other.login,
                 limit: since,
+                agent_access: false,
             },
         ]
     );

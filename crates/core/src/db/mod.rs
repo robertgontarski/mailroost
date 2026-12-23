@@ -5,8 +5,11 @@ mod key;
 pub mod mailboxes;
 pub mod messages;
 pub mod queue;
+pub(crate) mod references;
 mod schema;
+pub mod threads;
 mod values;
+pub mod words;
 
 use std::fmt::Write as _;
 use std::path::{self, Path, PathBuf};

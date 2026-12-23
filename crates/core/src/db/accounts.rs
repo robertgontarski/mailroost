@@ -3,9 +3,10 @@
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32};
 
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 use super::DbError;
+use super::messages::MessageId;
 use super::values::{expect_one, row_id, text_enum};
 use crate::secret_store::AccountId;
 
@@ -106,6 +107,8 @@ pub struct Account {
     pub port: NonZeroU16,
     pub login: String,
     pub limit: SyncLimit,
+    /// Whether agents may see the account and its mail; off for a new account.
+    pub agent_access: bool,
 }
 
 pub fn insert(connection: &Connection, account: &NewAccount) -> Result<AccountRowId, DbError> {
@@ -131,7 +134,8 @@ pub fn insert(connection: &Connection, account: &NewAccount) -> Result<AccountRo
 /// All accounts in the order they were added.
 pub fn list(connection: &Connection) -> Result<Vec<Account>, DbError> {
     let mut statement = connection.prepare_cached(
-        "SELECT id, uuid, kind, host, port, login, sync_limit_count, sync_limit_since
+        "SELECT id, uuid, kind, host, port, login, sync_limit_count, sync_limit_since,
+                agent_access
            FROM account
           ORDER BY id",
     )?;
@@ -151,7 +155,8 @@ pub fn find(
     login: &str,
 ) -> Result<Option<Account>, DbError> {
     let mut statement = connection.prepare_cached(
-        "SELECT id, uuid, kind, host, port, login, sync_limit_count, sync_limit_since
+        "SELECT id, uuid, kind, host, port, login, sync_limit_count, sync_limit_since,
+                agent_access
            FROM account
           WHERE host = ?1 AND port = ?2 AND login = ?3",
     )?;
@@ -171,6 +176,30 @@ pub fn set_sync_limit(
         )?
         .execute(params![account, count, since])?;
     expect_one(changed)
+}
+
+/// [`DbError::RowMissing`] when there is no such account.
+pub fn set_agent_access(
+    connection: &Connection,
+    account: AccountRowId,
+    allowed: bool,
+) -> Result<(), DbError> {
+    let changed = connection
+        .prepare_cached("UPDATE account SET agent_access = ?2 WHERE id = ?1")?
+        .execute(params![account, allowed])?;
+    expect_one(changed)
+}
+
+/// The account a message belongs to, or `None` when there is no such message.
+pub fn of_message(
+    connection: &Connection,
+    message: MessageId,
+) -> Result<Option<AccountRowId>, DbError> {
+    let account = connection
+        .prepare_cached("SELECT account_id FROM message WHERE id = ?1")?
+        .query_row([message], |row| row.get(0))
+        .optional()?;
+    Ok(account)
 }
 
 fn limit_columns(limit: SyncLimit) -> (Option<u32>, Option<String>) {
@@ -201,5 +230,6 @@ fn from_row(row: &Row<'_>) -> Result<Account, DbError> {
         port: row.get(4)?,
         login: row.get(5)?,
         limit,
+        agent_access: row.get(8)?,
     })
 }

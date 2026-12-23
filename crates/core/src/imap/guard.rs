@@ -121,6 +121,12 @@ impl<S> Guarded<S> {
         }
     }
 
+    /// Replaces the silence limit and starts counting anew.
+    pub(super) fn set_idle(&mut self, idle: Duration) {
+        self.idle = idle;
+        self.timer = None;
+    }
+
     pub(super) fn status(&self) -> Status {
         self.status
     }

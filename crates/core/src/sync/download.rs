@@ -10,13 +10,14 @@
 //! and it may replace a stored copy that is about to be removed: then it stays queued.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 
 use rusqlite::TransactionBehavior;
 
 use super::message::{self, Outcome, Outcomes, Source};
 use super::plan::{Active, Planned, Snapshot};
 use super::remote::{Failure, Remote, lost};
-use super::{FailureCode, Progress, SyncError, SyncSummary};
+use super::{FailureCode, Paused, Progress, SyncError, SyncSummary, pause};
 use crate::db::Database;
 use crate::db::accounts::AccountRowId;
 use crate::db::mailboxes::{MailboxId, MailboxUid, UidValidity};
@@ -71,6 +72,8 @@ struct Run<'a, F> {
     database: &'a mut Database,
     planned: &'a Planned,
     gmail: bool,
+    /// A quick pass, which may run inside a full run and must leave its queue alone.
+    quick: bool,
     /// Plain IMAP folders that hold copies under an old `UIDVALIDITY`.
     rebuilding: BTreeSet<MailboxId>,
     dates: BTreeMap<MailboxUid, Option<i64>>,
@@ -83,14 +86,15 @@ struct Run<'a, F> {
     failures: u32,
 }
 
+/// Downloads what is queued for the account, or only the positions `only` names.
 pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     database: &mut Database,
     remote: &mut Remote<S, C>,
-    account: AccountRowId,
-    gmail: bool,
+    (account, gmail): (AccountRowId, bool),
     planned: &Planned,
-    summary: &mut SyncSummary,
-    progress: &mut impl FnMut(Progress),
+    only: Option<&BTreeSet<MailboxUid>>,
+    (summary, progress): (&mut SyncSummary, &mut impl FnMut(Progress)),
+    between: &mut impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
 ) -> Result<Downloaded, SyncError> {
     let mut changed = BTreeSet::new();
     let mut folders = BTreeMap::new();
@@ -104,11 +108,15 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
             rebuilding.insert(id);
         }
     }
-    let items = queue::next(database.connection(), account, usize::MAX)?;
+    let mut items = queue::next(database.connection(), account, usize::MAX)?;
+    if let Some(only) = only {
+        items.retain(|item| only.contains(&item.position));
+    }
     let mut run = Run {
         database,
         planned,
         gmail,
+        quick: only.is_some(),
         rebuilding,
         dates: items
             .iter()
@@ -125,6 +133,7 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     for batch in items.chunks(BATCH) {
         let mut work = run.groups(batch)?;
         while let Some(group) = work.pop_front() {
+            pause(run.database, &run.dates, between).await?;
             let Some(&snapshot) = folders.get(&group.mailbox) else {
                 continue;
             };
@@ -199,6 +208,9 @@ impl<F: FnMut(Progress)> Run<'_, F> {
     /// The queued UIDs of such a folder mean nothing any more; the next run plans it again.
     fn drop_changed(&mut self, folder: &Active, current: UidValidity) -> Result<(), SyncError> {
         self.summary.changed_folders.push(folder.display.clone());
+        if self.quick {
+            return Ok(());
+        }
         queue::retain(
             self.database.connection(),
             folder.id,

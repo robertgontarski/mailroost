@@ -35,6 +35,27 @@ impl Default for MaxResults {
     }
 }
 
+/// Whose mail a search may look at. It has no default, so every caller has to say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountScope<'a> {
+    All,
+    /// Only the accounts listed; an empty list finds nothing.
+    Only(&'a [AccountRowId]),
+}
+
+impl AccountScope<'_> {
+    /// The list as a JSON array, bound as one parameter; `None` for all accounts.
+    fn json_list(self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::Only(accounts) => {
+                let ids: Vec<String> = accounts.iter().map(|id| id.0.to_string()).collect();
+                Some(format!("[{}]", ids.join(",")))
+            }
+        }
+    }
+}
+
 /// What to look for. It has no `Debug`, so that what the user searches for cannot end up in a log
 /// by accident.
 #[derive(Clone, Copy, Default)]
@@ -81,6 +102,7 @@ pub enum SearchOutcome {
 pub fn search(
     connection: &Connection,
     request: &SearchRequest<'_>,
+    scope: AccountScope<'_>,
 ) -> Result<SearchOutcome, DbError> {
     let from = request.from.map(str::trim);
     let expression = if request.text.trim().is_empty() {
@@ -94,7 +116,8 @@ pub fn search(
         };
         Some(expression)
     };
-    found(connection, expression.as_deref(), from, request.max).map(SearchOutcome::Found)
+    let results = found(connection, expression.as_deref(), from, scope, request.max)?;
+    Ok(SearchOutcome::Found(results))
 }
 
 /// Applies to the query the replacements the index was built with.
@@ -112,6 +135,7 @@ fn found(
     connection: &Connection,
     expression: Option<&str>,
     from: Option<&str>,
+    scope: AccountScope<'_>,
     max: MaxResults,
 ) -> Result<Results, DbError> {
     // why: without words there is no MATCH to run, and an always true test of ?1 keeps the
@@ -121,7 +145,9 @@ fn found(
     } else {
         "?1 IS NULL"
     };
-    // why: the inner query picks the newest ids first, so that text is read only for those
+    // why: the inner query picks the newest ids first, so that text is read only for those; the
+    // accounts are filtered there too, or hidden mail would take room in the limit and show in
+    // `truncated`
     let sql = format!(
         "SELECT newest.id, newest.internal_date, t.sender, t.subject, a.id, a.login,
                 EXISTS (SELECT 1 FROM message_location AS l
@@ -129,6 +155,7 @@ fn found(
            FROM (SELECT m.id, m.account_id, m.internal_date
                    FROM message AS m
                   WHERE {words}
+                    AND (?4 IS NULL OR m.account_id IN (SELECT value FROM json_each(?4)))
                     AND (?2 IS NULL OR EXISTS (
                             SELECT 1 FROM message_address AS f
                              WHERE f.message_id = m.id AND f.role = 'from'
@@ -143,17 +170,20 @@ fn found(
     // why: one row more than asked for tells whether the list was cut
     let mut hits = connection
         .prepare_cached(&sql)?
-        .query_map(params![expression, from, max.get() + 1], |row| {
-            Ok(Hit {
-                id: row.get(0)?,
-                date: row.get(1)?,
-                sender: row.get(2)?,
-                subject: row.get(3)?,
-                account: row.get(4)?,
-                account_login: row.get(5)?,
-                seen: row.get(6)?,
-            })
-        })?
+        .query_map(
+            params![expression, from, max.get() + 1, scope.json_list()],
+            |row| {
+                Ok(Hit {
+                    id: row.get(0)?,
+                    date: row.get(1)?,
+                    sender: row.get(2)?,
+                    subject: row.get(3)?,
+                    account: row.get(4)?,
+                    account_login: row.get(5)?,
+                    seen: row.get(6)?,
+                })
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     let truncated = hits.len() > wanted;
     hits.truncate(wanted);

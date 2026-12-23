@@ -1,10 +1,16 @@
-//! The `mailroost` command as a function, so that it can run against any secret store, data
-//! directory and streams. The binary passes the real ones and offers no way to change them.
+//! The `mailroost` command as a function, so that it can run against any data directory and
+//! streams. The binary passes the real ones and offers no way to change them.
+//!
+//! Every command but those of the background program itself asks that program, which listens in the
+//! data directory; this one opens neither the database nor the keychain nor a mail connection.
 
 mod account;
 mod args;
+mod connection;
+mod daemon;
 mod failure;
 mod folders;
+mod mcp;
 mod output;
 mod read;
 mod search;
@@ -13,13 +19,12 @@ mod terminal;
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser as _;
 use clap::error::ErrorKind;
-use mailroost_core::db::Database;
-use mailroost_core::db::accounts::{self, Account};
 use mailroost_core::secret_store::SecretStore;
 
 use args::{AccountCommand, Cli, Command};
@@ -28,12 +33,19 @@ use failure::Failure;
 /// Everything a command takes from its surroundings.
 pub struct Context<'a> {
     pub data_dir: &'a Path,
-    pub secrets: &'a dyn SecretStore,
-    /// Certificate authorities in DER form, trusted besides those of the system.
-    pub extra_roots: &'a [Vec<u8>],
     pub input: &'a mut dyn Input,
     pub out: &'a mut dyn Write,
     pub err: &'a mut dyn Write,
+    /// Without it `daemon install`, `uninstall` and `run` do nothing.
+    pub daemon: Option<DaemonHost>,
+}
+
+/// What installing and running the background program takes from its surroundings.
+pub struct DaemonHost {
+    /// The home directory, which holds `Library/LaunchAgents`.
+    pub home: PathBuf,
+    /// The secret store for the daemon, whose threads keep it for as long as it runs.
+    pub secrets: Arc<dyn SecretStore>,
 }
 
 /// Where typed or piped input comes from.
@@ -94,6 +106,8 @@ pub enum Exit {
     Held = 7,
     /// A synchronization did not get everything.
     Partial = 8,
+    /// Nothing listens where the background program would.
+    DaemonDown = 9,
 }
 
 impl Exit {
@@ -103,7 +117,7 @@ impl Exit {
             Self::Success => 0,
             Self::Held => 1,
             Self::Partial => 2,
-            Self::Failure | Self::Usage | Self::NotFound => 3,
+            Self::Failure | Self::Usage | Self::NotFound | Self::DaemonDown => 3,
             Self::Server => 4,
             Self::Authentication => 5,
             Self::Database => 6,
@@ -134,13 +148,19 @@ where
         Err(error) => return usage(&args, &error, &mut context),
     };
     let result = match cli.command {
-        Command::Account {
-            command: AccountCommand::Add(arguments),
-        } => account::add(&mut context, arguments),
+        Command::Account { command } => match command {
+            AccountCommand::Add(arguments) => account::add(&mut context, arguments),
+            AccountCommand::List(arguments) => account::list(&mut context, &arguments),
+            AccountCommand::AgentAccess(arguments) => {
+                account::agent_access(&mut context, &arguments)
+            }
+        },
         Command::Folders => folders::run(&mut context),
         Command::Sync(arguments) => sync::run(&mut context, &arguments),
         Command::Search(arguments) => search::run(&mut context, &arguments),
         Command::Read(arguments) => read::run(&mut context, &arguments),
+        Command::Daemon { command } => daemon::run(&mut context, &command),
+        Command::Mcp => mcp::run(&context),
     };
     let result = result.and_then(|exit| {
         context.out.flush()?;
@@ -175,34 +195,36 @@ fn usage(args: &[OsString], error: &clap::Error, context: &mut Context<'_>) -> E
         return Exit::Success;
     }
     // why: clap repeats what it does not understand, and after `account` that can be a password
-    let subcommand = args.iter().skip(1).find(|argument| {
-        ["account", "folders", "sync", "search", "read"]
-            .iter()
-            .any(|name| argument.as_os_str() == *name)
+    let subcommand = args.iter().enumerate().skip(1).find(|(_, argument)| {
+        [
+            "account", "folders", "sync", "search", "read", "daemon", "mcp",
+        ]
+        .iter()
+        .any(|name| argument.as_os_str() == *name)
     });
-    let text = if subcommand.is_some_and(|name| name == "account") {
-        "error: the command is `mailroost account add [--host HOST] [--port PORT] [--login LOGIN]`\n\
-         The password is asked for, or read from standard input; never pass it as an argument.\n"
-            .to_owned()
-    } else {
-        text
+    let text = match subcommand {
+        Some((index, name)) if name == "account" => {
+            account_usage(args.get(index + 1).and_then(|next| next.to_str())).to_owned()
+        }
+        _ => text,
     };
     let _ = context.err.write_all(text.as_bytes());
     Exit::Usage
 }
 
-fn open(context: &Context<'_>) -> Result<Database, Failure> {
-    Ok(Database::open(context.data_dir, context.secrets)?)
-}
-
-/// The accounts, of which there has to be at least one.
-fn all_accounts(database: &Database) -> Result<Vec<Account>, Failure> {
-    let accounts = accounts::list(database.connection())?;
-    if accounts.is_empty() {
-        return Err(Failure::new(
-            Exit::NotFound,
-            "there is no account yet; add one with `mailroost account add`",
-        ));
+/// The usage of the `account` command that `next` names, without anything that was typed.
+fn account_usage(next: Option<&str>) -> &'static str {
+    match next {
+        Some("list") => "error: the command is `mailroost account list [--json]`\n",
+        Some("agent-access") => {
+            "error: the command is `mailroost account agent-access <NUMBER> on|off`\n\
+             `mailroost account list` shows the numbers.\n"
+        }
+        _ => {
+            "error: the command is `mailroost account add [--host HOST] [--port PORT] \
+             [--login LOGIN]`\n\
+             The password is asked for, or read from standard input; never pass it as an \
+             argument.\n"
+        }
     }
-    Ok(accounts)
 }

@@ -162,6 +162,12 @@ impl Folder {
         self
     }
 
+    pub(crate) fn has_attribute(&self, wanted: &str) -> bool {
+        self.attributes
+            .iter()
+            .any(|attribute| attribute.eq_ignore_ascii_case(wanted))
+    }
+
     pub(crate) fn selectable(&self) -> bool {
         !self.attributes.iter().any(|attribute| {
             attribute.eq_ignore_ascii_case("\\Noselect")
@@ -179,6 +185,15 @@ pub struct Store {
     /// Announces `X-GM-EXT-1` and answers the `X-GM-*` items.
     pub gmail: bool,
     pub condstore: bool,
+    /// Announces and accepts `IDLE`.
+    pub idle: bool,
+    /// Announces `UIDPLUS` and sends `APPENDUID` and `COPYUID`.
+    pub uidplus: bool,
+    /// Announces and accepts `MOVE`.
+    pub uid_move: bool,
+    /// Keeps an appended Gmail message out of `\All` until [`publish_to_all`](Self::publish_to_all).
+    pub gmail_all_delayed: bool,
+    pub(crate) deferred: Vec<Message>,
     pub label_form: LabelForm,
     /// Sends `NIL` instead of `()` for a message without labels.
     pub nil_for_no_labels: bool,
@@ -200,6 +215,11 @@ impl Store {
             password: password.into(),
             gmail: false,
             condstore: false,
+            idle: true,
+            uidplus: true,
+            uid_move: true,
+            gmail_all_delayed: false,
+            deferred: Vec::new(),
             label_form: LabelForm::Atom,
             nil_for_no_labels: false,
             folders: Vec::new(),
@@ -297,6 +317,23 @@ impl Store {
             message.uid = folder.uid_next;
             folder.uid_next += 1;
         }
+    }
+
+    /// Lets the messages held back by `gmail_all_delayed` appear in `\All`.
+    pub fn publish_to_all(&mut self) {
+        let Some(all) = self.all_mail() else {
+            return;
+        };
+        for message in std::mem::take(&mut self.deferred) {
+            self.add(&all, message);
+        }
+    }
+
+    pub(crate) fn all_mail(&self) -> Option<String> {
+        self.folders
+            .iter()
+            .find(|folder| folder.has_attribute("\\All"))
+            .map(|folder| folder.name.clone())
     }
 
     fn touch(&mut self, folder: &str) -> u64 {

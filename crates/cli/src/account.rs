@@ -1,21 +1,17 @@
-//! `account add`, and what the commands that connect share.
+//! `account add`, `account list` and `account agent-access`.
 
 use std::num::NonZeroU16;
 
-use mailroost_core::db::Database;
-use mailroost_core::db::DbError;
-use mailroost_core::db::accounts::{self, Account, AccountKind, NewAccount, SyncLimit};
-use mailroost_core::imap::{ImapError, ImapErrorKind, ImapSource, MailSource as _, ServerConfig};
-use mailroost_core::secret_store::{AccountId, Secret, SecretKey};
-use tokio::runtime::Runtime;
+use mailroost_core::imap::ServerConfig;
+use mailroost_daemon::protocol::{AccountInfo, AccountKind, Password, Request, Response, SCHEMA};
+use serde::Serialize;
 
-use crate::args::AddArgs;
+use crate::args::{Access, AddArgs, AgentAccessArgs, ListArgs};
+use crate::connection::{self, Daemon};
 use crate::failure::Failure;
+use crate::output;
 use crate::terminal;
 use crate::{Context, Exit};
-
-const GMAIL_HOSTS: [&str; 2] = ["imap.gmail.com", "imap.googlemail.com"];
-const APP_PASSWORD_LETTERS: usize = 16;
 
 pub(crate) fn add(context: &mut Context<'_>, arguments: AddArgs) -> Result<Exit, Failure> {
     let interactive = context.input.interactive();
@@ -48,13 +44,16 @@ pub(crate) fn add(context: &mut Context<'_>, arguments: AddArgs) -> Result<Exit,
         ));
     }
 
-    let mut database = crate::open(context)?;
-    if accounts::find(database.connection(), &host, port, &login)?.is_some() {
-        return Err(Failure::new(
-            Exit::Failure,
-            format!("the account {login} on {host}:{port} is already added"),
-        ));
-    }
+    // why: a missing daemon or an account that is there already is told before a password is typed.
+    // The connection is not kept, as the daemon closes one that waits for a person too long
+    let check = Request::AccountCheck {
+        host: host.clone(),
+        port,
+        login: login.clone(),
+    };
+    let Response::Done = Daemon::connect(context)?.call(&check)? else {
+        return Err(connection::unexpected());
+    };
 
     let typed = context
         .input
@@ -63,106 +62,86 @@ pub(crate) fn add(context: &mut Context<'_>, arguments: AddArgs) -> Result<Exit,
     if typed.is_empty() {
         return Err(Failure::new(Exit::Usage, "the password is empty"));
     }
-    let gmail_host = GMAIL_HOSTS
-        .iter()
-        .any(|known| host.trim_end_matches('.').eq_ignore_ascii_case(known));
-    let password = Secret::new(normalized(typed, gmail_host));
-
-    let server = server(context, &host, port);
-    let gmail = runtime()?
-        .block_on(async {
-            let mut source = connect(&server, &login, &password).await?;
-            let capabilities = source.capabilities().await?;
-            // why: the login is proven, so a failed goodbye changes nothing
-            let _ = source.logout().await;
-            Ok(capabilities.has("X-GM-EXT-1"))
-        })
-        .map_err(|error: ImapError| login_failure(error, gmail_host, &password))?;
-
-    let kind = if gmail {
-        AccountKind::Gmail
-    } else {
-        AccountKind::Imap
-    };
-    let account = NewAccount {
-        uuid: AccountId::random().map_err(|kind| {
-            Failure::new(
-                Exit::Failure,
-                format!("cannot generate an account id: {kind}"),
-            )
-        })?,
-        kind,
+    let request = Request::AccountAdd {
         host,
         port,
         login,
-        limit: SyncLimit::Full,
+        password: Password::new(typed),
     };
-    save(context, &mut database, &account, &password)?;
+    let Response::AccountAdded(account) = Daemon::connect(context)?.call(&request)? else {
+        return Err(connection::unexpected());
+    };
 
     writeln!(
         context.out,
         "Added {} on {} ({}). Run `mailroost sync` to download the mail.",
         terminal::line(&account.login),
         terminal::line(&account.host),
-        kind_name(kind),
+        kind_name(account.kind),
     )?;
     Ok(Exit::Success)
 }
 
-// why: the row stays uncommitted until the password is stored, so no account can be left without
-// one. A password that could not be committed is taken back; only a crash between the two leaves an
-// unused entry, under an id that nothing else gets.
-fn save(
-    context: &Context<'_>,
-    database: &mut Database,
-    account: &NewAccount,
-    password: &Secret,
-) -> Result<(), Failure> {
-    let key = SecretKey::ImapPassword(account.uuid.clone());
-    let transaction = database
-        .connection_mut()
-        .transaction()
-        .map_err(DbError::from)?;
-    accounts::insert(&transaction, account)?;
-    context.secrets.set(&key, password)?;
-    if let Err(error) = transaction.commit() {
-        // why: the failed commit is what the user has to hear about
-        let _ = context.secrets.delete(&key);
-        return Err(DbError::from(error).into());
-    }
-    Ok(())
+/// What `account list --json` prints.
+#[derive(Serialize)]
+struct AccountList {
+    schema: u32,
+    accounts: Vec<AccountInfo>,
 }
 
-/// Google shows an app password in groups with spaces that are not part of it.
-fn normalized(password: String, gmail_host: bool) -> String {
-    let joined: String = password.split_whitespace().collect();
-    let app_password = joined.len() == APP_PASSWORD_LETTERS
-        && joined.bytes().all(|byte| byte.is_ascii_alphabetic());
-    if gmail_host && app_password {
-        joined
+pub(crate) fn list(context: &mut Context<'_>, arguments: &ListArgs) -> Result<Exit, Failure> {
+    let Response::Accounts(accounts) = Daemon::connect(context)?.call(&Request::AccountList)?
+    else {
+        return Err(connection::unexpected());
+    };
+    if arguments.json {
+        let list = AccountList {
+            schema: SCHEMA,
+            accounts,
+        };
+        output::json(context.out, &list)?;
+    } else if accounts.is_empty() {
+        writeln!(
+            context.err,
+            "There is no account yet; add one with `mailroost account add`."
+        )?;
     } else {
-        password
+        for account in &accounts {
+            writeln!(
+                context.out,
+                "{}  {} on {}:{} ({})  agent access: {}",
+                account.number(),
+                terminal::line(&account.login),
+                terminal::line(&account.host),
+                account.port,
+                kind_name(account.kind),
+                if account.agent_access { "on" } else { "off" },
+            )?;
+        }
     }
+    Ok(Exit::Success)
 }
 
-fn login_failure(error: ImapError, gmail_host: bool, password: &Secret) -> Failure {
-    let hint = match error.kind {
-        ImapErrorKind::LoginRefused if gmail_host => {
-            "; Gmail takes an app password here, which needs 2-Step Verification, not the \
-             password of the Google account"
-        }
-        ImapErrorKind::LoginRefused if password.expose().contains(&b' ') => {
-            "; if this is a Gmail app password, type it without spaces"
-        }
-        ImapErrorKind::InvalidInput => "; check the server name",
-        _ => "",
+pub(crate) fn agent_access(
+    context: &mut Context<'_>,
+    arguments: &AgentAccessArgs,
+) -> Result<Exit, Failure> {
+    let request = Request::AgentAccess {
+        account: arguments.account,
+        allowed: arguments.access == Access::On,
     };
-    let exit = match error.kind {
-        ImapErrorKind::LoginRefused => Exit::Authentication,
-        ImapErrorKind::InvalidInput => Exit::Usage,
-        _ => Exit::Server,
+    let Response::AgentAccessSet(account) = Daemon::connect(context)?.call(&request)? else {
+        return Err(connection::unexpected());
     };
-    Failure::new(exit, format!("{error}{hint}; the account was not added"))
+    writeln!(
+        context.out,
+        "Agent access is now {} for account {}, {} on {}.",
+        if account.agent_access { "on" } else { "off" },
+        account.number(),
+        terminal::line(&account.login),
+        terminal::line(&account.host),
+    )?;
+    Ok(Exit::Success)
 }
 
 fn ask(context: &mut Context<'_>, prompt: &str) -> Result<String, Failure> {
@@ -186,37 +165,4 @@ pub(crate) fn kind_name(kind: AccountKind) -> &'static str {
         AccountKind::Gmail => "Gmail",
         AccountKind::Imap => "IMAP",
     }
-}
-
-pub(crate) fn server(context: &Context<'_>, host: &str, port: NonZeroU16) -> ServerConfig {
-    let mut server = ServerConfig::new(host, port);
-    server.extra_roots = context.extra_roots.to_vec();
-    server
-}
-
-pub(crate) async fn connect(
-    server: &ServerConfig,
-    login: &str,
-    password: &Secret,
-) -> Result<ImapSource, ImapError> {
-    let mut source = ImapSource::new(server.clone());
-    source.login(login, password).await?;
-    Ok(source)
-}
-
-pub(crate) fn stored_password(context: &Context<'_>, account: &Account) -> Result<Secret, Failure> {
-    let key = SecretKey::ImapPassword(account.uuid.clone());
-    context.secrets.get(&key).map_err(|error| {
-        Failure::new(
-            Exit::Database,
-            format!("cannot get the password of this account: {error}"),
-        )
-    })
-}
-
-pub(crate) fn runtime() -> Result<Runtime, Failure> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Failure::new(Exit::Failure, format!("cannot start: {}", error.kind())))
 }

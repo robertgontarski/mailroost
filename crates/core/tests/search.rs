@@ -3,7 +3,9 @@ mod common;
 use mailroost_core::db::Database;
 use mailroost_core::db::accounts::{self, AccountRowId};
 use mailroost_core::db::messages::{self, Address, AddressRole, Message, MessageId, MessageText};
-use mailroost_core::search::{MaxResults, Results, SearchOutcome, SearchRequest, search};
+use mailroost_core::search::{
+    AccountScope, MaxResults, Results, SearchOutcome, SearchRequest, search,
+};
 use mailroost_core::secret_store::InMemorySecretStore;
 use tempfile::TempDir;
 
@@ -47,7 +49,7 @@ impl Mail {
     }
 
     fn outcome(&self, request: SearchRequest<'_>) -> SearchOutcome {
-        search(self.database.connection(), &request)
+        search(self.database.connection(), &request, AccountScope::All)
             .unwrap_or_else(|error| panic!("searching for {:?}: {error}", request.text))
     }
 

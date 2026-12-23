@@ -15,9 +15,13 @@ pub enum Action {
     DropAfterOk,
     /// Closes without answering.
     Drop,
+    /// Asks for the content of `APPEND`, reads half of it, then closes. Nothing is stored.
+    DropInContent,
     /// Tagged `NO`, with this response code, after the untagged responses of the other UIDs.
     No(Option<&'static str>),
     Bad,
+    /// Sends this many untagged responses, then a tagged `NO`. The connection stays.
+    NoAfter(usize),
     /// `* BYE`, then closes.
     Bye(Option<&'static str>),
     /// Keeps the connection open and never answers.
@@ -27,6 +31,13 @@ pub enum Action {
 }
 
 /// One planned failure. It fires once unless told otherwise.
+///
+/// `Drop`, `No`, `Bad`, `Bye`, `Silence` and `DropInContent` leave the command without effect; the
+/// other actions let it take effect. [`applied`](Self::applied) overrides that. For `IDLE` the
+/// effect is the waiting itself: without it the fault answers in place of `+`, with it the fault
+/// acts after `+`, and `No`, `Bad` and the `DropBeforeOk` pair act on `DONE`.
+///
+/// `No` aimed [`for_uids`](Self::for_uids) at `UID MOVE` moves the other messages only.
 #[derive(Debug, Clone)]
 pub struct Fault {
     command: String,
@@ -34,6 +45,7 @@ pub struct Fault {
     pub(crate) uids: BTreeSet<u32>,
     skip: usize,
     remaining: Option<usize>,
+    applied: Option<bool>,
     pub(crate) action: Action,
 }
 
@@ -46,6 +58,7 @@ impl Fault {
             uids: BTreeSet::new(),
             skip: 0,
             remaining: Some(1),
+            applied: None,
             action,
         }
     }
@@ -77,6 +90,32 @@ impl Fault {
         self.remaining = None;
         self
     }
+
+    /// Whether the command takes effect all the same, or does not.
+    pub fn applied(mut self, applied: bool) -> Self {
+        self.applied = Some(applied);
+        self
+    }
+
+    /// Whether this is a `No` that lets `UID MOVE` move the messages it was not aimed at.
+    pub(crate) fn splits_move(&self, line: &str) -> bool {
+        self.applied.is_none()
+            && matches!(self.action, Action::No(_))
+            && !self.uids.is_empty()
+            && line.to_ascii_uppercase().starts_with("UID MOVE")
+    }
+
+    pub(crate) fn takes_effect(&self) -> bool {
+        self.applied.unwrap_or(!matches!(
+            self.action,
+            Action::No(_)
+                | Action::Bad
+                | Action::Bye(_)
+                | Action::Drop
+                | Action::DropInContent
+                | Action::Silence
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -98,7 +137,8 @@ impl Plan {
                     .as_ref()
                     .is_none_or(|text| line.contains(text))
                 && (fault.uids.is_empty() || !fault.uids.is_disjoint(uids))
-                && (fault.action != Action::DropInLiteral || has_literal);
+                && (fault.action != Action::DropInLiteral || has_literal)
+                && (fault.action != Action::DropInContent || line.starts_with("APPEND"));
             if !applies {
                 continue;
             }

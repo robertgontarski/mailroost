@@ -51,7 +51,7 @@ impl<'a> Entity<'a> {
         fields
     }
 
-    fn field(&self, name: &str) -> Option<Vec<u8>> {
+    pub(crate) fn field(&self, name: &str) -> Option<Vec<u8>> {
         self.fields().into_iter().find_map(|field| {
             let colon = field.iter().position(|&byte| byte == b':')?;
             field[..colon]

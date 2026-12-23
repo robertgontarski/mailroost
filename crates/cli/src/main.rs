@@ -1,12 +1,12 @@
 use std::io::{self, BufRead as _, IsTerminal as _};
 use std::process::ExitCode;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use mailroost_cli::{Context, Exit, Input};
+use mailroost_cli::{Context, DaemonHost, Exit, Input};
 use mailroost_core::secret_store::{Secret, SecretError, SecretKey, SecretStore};
 
-/// The keychain, opened only when a command needs a secret, so that `--help` and usage errors
-/// never touch it.
+/// The keychain, opened only when the daemon needs a secret, so that no other command ever touches
+/// it.
 #[derive(Default)]
 struct LazyKeychain(OnceLock<Box<dyn SecretStore>>);
 
@@ -74,14 +74,16 @@ fn main() -> ExitCode {
         let _ = io::Write::write_all(&mut io::stderr(), b"error: there is no home directory\n");
         return Exit::Failure.into();
     };
-    let secrets = LazyKeychain::default();
     let context = Context {
         data_dir: &home.join("Library/Application Support/mailroost"),
-        secrets: &secrets,
-        extra_roots: &[],
         input: &mut StandardInput,
-        out: &mut io::stdout().lock(),
+        // why: not locked, as the MCP server writes to it from other threads
+        out: &mut io::stdout(),
         err: &mut io::stderr(),
+        daemon: Some(DaemonHost {
+            home,
+            secrets: Arc::new(LazyKeychain::default()),
+        }),
     };
     mailroost_cli::run(std::env::args_os(), context).into()
 }

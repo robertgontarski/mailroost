@@ -8,7 +8,7 @@ use super::SyncError;
 const FILE_NAME: &str = "sync.lock";
 
 /// Held until the file is dropped; the system releases it when the process dies.
-pub(super) fn acquire(directory: &Path) -> Result<File, SyncError> {
+pub(crate) fn acquire(directory: &Path) -> Result<File, SyncError> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)

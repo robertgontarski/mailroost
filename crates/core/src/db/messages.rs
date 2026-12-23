@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use super::DbError;
 use super::accounts::AccountRowId;
 use super::mailboxes::{MailboxId, MailboxUid, Uid, UidValidity};
 use super::values::{from_integer, row_id, text_enum, to_integer};
+use super::{DbError, references};
 
 row_id!(MessageId);
 
@@ -105,7 +105,8 @@ pub struct Flags {
     pub deleted: bool,
 }
 
-/// Stores the message without a location; `add_location` gives it one.
+/// Stores the message, with the identifiers that tie it to its thread, without a location;
+/// `add_location` gives it one.
 pub fn insert(connection: &Connection, message: &Message) -> Result<MessageId, DbError> {
     let size = to_integer(message.size)?;
     connection
@@ -131,6 +132,8 @@ pub fn insert(connection: &Connection, message: &Message) -> Result<MessageId, D
             message.body_state,
         ])?;
     let id = MessageId(connection.last_insert_rowid());
+
+    insert_references(connection, id, message)?;
 
     let text = &message.text;
     connection
@@ -278,6 +281,58 @@ pub fn add_location(
             flags.deleted,
         ])?;
     Ok(())
+}
+
+/// The newest message of the account whose `Message-ID` header is exactly `<id>`.
+pub fn find_by_message_id(
+    connection: &Connection,
+    account: AccountRowId,
+    message_id: &str,
+) -> Result<Option<MessageId>, DbError> {
+    let bare = message_id.trim_start_matches('<').trim_end_matches('>');
+    // why: the references are the only index over identifiers
+    let id = connection
+        .prepare_cached(
+            "SELECT m.id
+               FROM message_reference AS r
+               JOIN message AS m ON m.id = r.message_id
+              WHERE r.account_id = ?1 AND r.identifier = ?2 AND m.message_id = ?3
+              ORDER BY m.id DESC
+              LIMIT 1",
+        )?
+        .query_row(params![account, bare, message_id], |row| row.get(0))
+        .optional()?;
+    Ok(id)
+}
+
+/// Every position the message is stored at, with its flags there.
+pub fn positions_of(
+    connection: &Connection,
+    id: MessageId,
+) -> Result<Vec<(MailboxUid, Flags)>, DbError> {
+    let positions = connection
+        .prepare_cached(
+            "SELECT mailbox_id, uidvalidity, uid, seen, answered, flagged, draft, deleted
+               FROM message_location
+              WHERE message_id = ?1",
+        )?
+        .query_map([id], |row| {
+            let position = MailboxUid {
+                mailbox: row.get(0)?,
+                uidvalidity: row.get(1)?,
+                uid: row.get(2)?,
+            };
+            let flags = Flags {
+                seen: row.get(3)?,
+                answered: row.get(4)?,
+                flagged: row.get(5)?,
+                draft: row.get(6)?,
+                deleted: row.get(7)?,
+            };
+            Ok((position, flags))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(positions)
 }
 
 /// The message stored at this position, if any.
@@ -452,6 +507,24 @@ pub fn delete(connection: &Connection, ids: &[MessageId]) -> Result<(), DbError>
     let mut statement = connection.prepare_cached("DELETE FROM message WHERE id = ?1")?;
     for id in ids {
         statement.execute([id])?;
+    }
+    Ok(())
+}
+
+fn insert_references(
+    connection: &Connection,
+    id: MessageId,
+    message: &Message,
+) -> Result<(), DbError> {
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO message_reference (message_id, account_id, identifier) VALUES (?1, ?2, ?3)",
+    )?;
+    for identifier in references::identifiers(
+        message.message_id.as_deref(),
+        message.in_reply_to.as_deref(),
+        message.references.as_deref(),
+    ) {
+        statement.execute(params![id, message.account, identifier])?;
     }
     Ok(())
 }

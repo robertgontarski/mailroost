@@ -1,6 +1,9 @@
 //! The commands of `mailroost` from the account to reading, and their exit codes.
 
 use std::fs;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mailroost_cli::Exit;
 use mailroost_core::db::accounts::AccountKind;
@@ -8,7 +11,7 @@ use mailroost_core::secret_store::{SecretKey, SecretStore as _};
 use mailroost_testkit::{Action, FakeServer, Fault, Folder, Message};
 
 use crate::rig::{
-    ALL_MAIL, Mailroost, PASSWORD, Recording, USER, gmail_store, inbox_of, results, store,
+    ALL_MAIL, Mailroost, PASSWORD, USER, gmail_store, inbox_of, results, run_in, store,
 };
 
 /// "Zażółć żółw w Łodzi" in ISO-8859-2.
@@ -198,19 +201,26 @@ fn what_is_missing_and_what_cannot_be_opened_have_their_own_exit_codes() {
         .expect("the password was stored");
     assert_eq!(mailroost.command(&["sync"]).exit, Exit::Database);
 
-    let database = mailroost.directory.path();
+    // why: a daemon that runs has the database open already; without the key is how one starts
+    mailroost.stop_daemon();
+    let database = mailroost.directory.path().to_owned();
     let files = || {
-        let mut files: Vec<_> = fs::read_dir(database)
+        let mut files: Vec<_> = fs::read_dir(&database)
             .expect("the data directory")
-            .map(|entry| entry.expect("an entry").path())
+            .map(|entry| entry.expect("an entry"))
+            // why: the socket, the lock and the log of the daemon are not the database
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with("daemon."))
+            .map(|entry| entry.path())
             .map(|path| (fs::read(&path).expect("a file"), path))
             .collect();
         files.sort();
         files
     };
     let before = files();
-    mailroost.secrets = Recording::default();
+    mailroost.secrets = Arc::default();
     let without_key = mailroost.command(&["search", "weekly"]);
+
+    mailroost.stop_daemon();
 
     assert_eq!(without_key.exit, Exit::Database, "{}", without_key.err);
     assert!(without_key.err.contains("key"), "{}", without_key.err);
@@ -229,6 +239,7 @@ fn limit_and_since_narrow_the_download_and_full_brings_the_rest() {
         mailroost.add(&server);
 
         mailroost.command(&["sync", narrow[0], narrow[1]]).ok();
+        mailroost.settle(&server);
 
         assert_eq!(mailroost.subjects(&["weekly"]), expected, "{narrow:?}");
         mailroost.command(&["sync", "--full"]).ok();
@@ -254,6 +265,7 @@ fn an_incomplete_sync_says_so_and_the_next_one_finishes_it() {
     );
 
     let cut = mailroost.command(&["sync"]);
+    mailroost.settle(&server);
     server.clear_faults();
     let finished = mailroost.command(&["sync"]).ok();
 
@@ -269,6 +281,7 @@ fn a_held_back_removal_is_explained_and_happens_only_with_consent() {
     let mut mailroost = Mailroost::new();
     mailroost.add(&server);
     mailroost.command(&["sync"]).ok();
+    mailroost.settle(&server);
     server.update(|store| {
         for uid in 1..=10 {
             store.expunge("INBOX", uid);
@@ -303,6 +316,7 @@ fn a_mail_left_out_of_a_renumbered_folder_is_reported_and_consent_is_offered() {
     let mut mailroost = Mailroost::new();
     mailroost.add(&server);
     mailroost.command(&["sync"]).ok();
+    mailroost.settle(&server);
     server.update(|store| store.renumber("INBOX", 7, 101));
     server.inject(
         Fault::new("UID FETCH", Action::Omit)
@@ -344,6 +358,7 @@ fn allow_mass_delete_is_not_suggested_when_it_cannot_help() {
     let mut mailroost = Mailroost::new();
     mailroost.add(&server);
     mailroost.command(&["sync"]).ok();
+    mailroost.settle(&server);
     server.inject(Fault::new("UID SEARCH", Action::Omit).for_uids([2]));
 
     let held = mailroost.command(&["sync"]);
@@ -391,4 +406,98 @@ fn folders_tells_which_folders_are_synchronized() {
         "{}",
         run.out
     );
+}
+
+#[test]
+fn without_the_daemon_every_command_says_how_to_start_it_and_exits_with_9() {
+    let mailroost = Mailroost::new();
+    let add = ["account", "add", "--host", "localhost", "--login", USER];
+    let mut commands: Vec<&[&str]> = vec![
+        &add,
+        &["account", "list"],
+        &["account", "agent-access", "1", "on"],
+        &["folders"],
+        &["sync"],
+        &["search", "weekly"],
+        &["read", "1"],
+    ];
+    if cfg!(target_os = "macos") {
+        commands.push(&["daemon", "status"]);
+    }
+
+    for args in commands {
+        let run = mailroost.without_daemon(args, &format!("{PASSWORD}\n"));
+
+        assert_eq!(run.exit, Exit::DaemonDown, "{args:?}: {}", run.err);
+        assert!(run.err.contains("mailroost daemon install"), "{}", run.err);
+        assert!(run.out.is_empty(), "{args:?}: {}", run.out);
+    }
+}
+
+#[test]
+fn search_and_read_answer_while_a_sync_is_under_way() {
+    let mut server = FakeServer::start(inbox_of(1));
+    let mut mailroost = Mailroost::new();
+    mailroost.add(&server);
+    mailroost.command(&["sync"]).ok();
+    mailroost.settle(&server);
+    server.update(|store| {
+        store.add("INBOX", Message::plain("report-2", "weekly"));
+    });
+    server.inject(Fault::new("UID FETCH", Action::Silence).containing("BODY"));
+    let data_dir = mailroost.directory.path().to_owned();
+    let syncing = thread::spawn(move || run_in(&data_dir, &["sync"], ""));
+    let started = Instant::now();
+    while server.pending_faults() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no download");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let id = mailroost.id_of("report");
+    let read = mailroost.command(&["read", &id]).ok();
+    let still_syncing = !syncing.is_finished();
+    server.stop();
+    let ended = syncing.join().expect("the sync");
+
+    assert!(still_syncing);
+    assert!(read.out.contains("report-1"), "{}", read.out);
+    assert_eq!(ended.exit, Exit::Server, "{}{}", ended.out, ended.err);
+}
+
+#[test]
+fn accounts_are_listed_with_their_number_and_agent_access_is_switched_by_number() {
+    let server = FakeServer::start(inbox_of(0));
+    let mut mailroost = Mailroost::new();
+    mailroost.add(&server);
+    let id = mailroost.accounts()[0].row_id.0.to_string();
+    let access = || {
+        let listed = mailroost
+            .command(&["account", "list", "--json"])
+            .ok()
+            .json();
+        assert_eq!(listed["schema"], 1);
+        listed["accounts"][0]["agent_access"].clone()
+    };
+    assert_eq!(access(), false);
+
+    mailroost
+        .command(&["account", "agent-access", &id, "on"])
+        .ok();
+    assert_eq!(access(), true);
+    let listed = mailroost.command(&["account", "list"]).ok();
+    mailroost
+        .command(&["account", "agent-access", &id, "off"])
+        .ok();
+    let unknown = mailroost.command(&["account", "agent-access", "99", "on"]);
+
+    assert!(
+        listed
+            .out
+            .starts_with(&format!("{id}  {USER} on localhost:"))
+            && listed.out.contains("agent access: on"),
+        "{}",
+        listed.out
+    );
+    assert_eq!(access(), false);
+    assert_eq!(unknown.exit, Exit::NotFound, "{}", unknown.err);
 }

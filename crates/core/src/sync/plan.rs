@@ -32,7 +32,7 @@ pub(super) struct Active {
     pub(super) id: MailboxId,
     pub(super) name: MailboxName,
     pub(super) display: String,
-    progress: Option<MailboxProgress>,
+    pub(super) progress: Option<MailboxProgress>,
 }
 
 /// One folder as it was found, before anything of this run was stored.
@@ -43,6 +43,8 @@ pub(super) struct Snapshot {
     pub(super) listed: BTreeSet<Uid>,
     /// Positions stored before this run, under the current `UIDVALIDITY`.
     pub(super) stored: BTreeSet<Uid>,
+    /// Positions queued before this run, pending or failed, under the current `UIDVALIDITY`.
+    pub(super) queued: BTreeSet<Uid>,
     /// `false` when the list is shorter than the folder said it is.
     pub(super) complete: bool,
     /// A listed message could not be matched against the stored Gmail mail that lost its position,
@@ -58,6 +60,8 @@ pub(super) struct Planned {
     pub(super) folders: Vec<Snapshot>,
     /// Stored folders the server's folder list no longer has, with their names.
     pub(super) vanished: Vec<(MailboxId, String)>,
+    /// What the vanished folders held when the folder list was read.
+    pub(super) vanished_positions: BTreeSet<MailboxUid>,
     /// The server listed no folder at all.
     pub(super) no_folders: bool,
     /// Plain IMAP: the dates of the mail stored in the vanished folders.
@@ -65,6 +69,17 @@ pub(super) struct Planned {
 }
 
 impl Planned {
+    /// Folders of a quick pass, which lists only new mail and knows of no vanished folder.
+    pub(super) fn arrivals(folders: Vec<Snapshot>) -> Self {
+        Self {
+            folders,
+            vanished: Vec::new(),
+            vanished_positions: BTreeSet::new(),
+            no_folders: false,
+            vanished_dates: BTreeSet::new(),
+        }
+    }
+
     /// Whether a message of this date may be one of a vanished folder under a new name: a rename
     /// keeps the date, and a date the server never told may be any.
     pub(super) fn may_be_vanished(&self, date: Option<i64>) -> bool {
@@ -125,9 +140,7 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
         &ended(retried(async || remote.list().await).await)?,
     );
     let no_folders = folders.is_empty();
-    let all_mail =
-        |folder: &Folder| folder.listing.role == Some(MailboxRole::All) && folder.skip.is_none();
-    if gmail && !folders.iter().any(all_mail) {
+    if gmail && !shows_all_mail(&folders) {
         return Err(SyncError::AllMailMissing);
     }
 
@@ -145,10 +158,9 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
         let display = folder.display.clone();
         let examined = match retried(async || remote.examine(&folder.name).await).await {
             Ok(mut examined) => {
-                // why: RFC 7162 limits it to 63 bits, and a larger one could not be stored
                 examined.highest_modseq = examined
                     .highest_modseq
-                    .filter(|modseq| condstore && i64::try_from(modseq.get()).is_ok());
+                    .filter(|&modseq| condstore && storable(modseq));
                 examined
             }
             // why: one folder the server cannot open must not stop the others
@@ -197,6 +209,11 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
         accounts::set_sync_limit(&transaction, account.row_id, limit)?;
         queue::retry_failed(&transaction, account.row_id)?;
     }
+    let mut vanished_positions = BTreeSet::new();
+    for &(mailbox, _) in &vanished {
+        let here = messages::locations(&transaction, mailbox)?;
+        vanished_positions.extend(here.into_iter().map(|(position, ..)| position));
+    }
     let mut vanished_dates = BTreeSet::new();
     if !gmail {
         for &(mailbox, _) in &vanished {
@@ -211,12 +228,25 @@ pub(super) async fn run<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     Ok(Planned {
         folders: listed.into_iter().map(|folder| folder.snapshot).collect(),
         vanished,
+        vanished_positions,
         no_folders,
         vanished_dates,
     })
 }
 
-fn ended<T>(result: Result<T, Stop>) -> Result<T, SyncError> {
+/// Whether `HIGHESTMODSEQ` can be kept: RFC 7162 limits it to 63 bits, and a larger one could
+/// not be stored.
+pub(super) fn storable(modseq: NonZeroU64) -> bool {
+    i64::try_from(modseq.get()).is_ok()
+}
+
+pub(super) fn shows_all_mail(folders: &[Folder]) -> bool {
+    folders
+        .iter()
+        .any(|folder| folder.listing.role == Some(MailboxRole::All) && folder.skip.is_none())
+}
+
+pub(super) fn ended<T>(result: Result<T, Stop>) -> Result<T, SyncError> {
     result.map_err(|stop| match stop {
         Stop::End(error) => error,
         // why: no request made outside a folder can end this way
@@ -363,6 +393,7 @@ async fn list_folder<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
     let connection = database.connection();
     let stored = messages::location_dates(connection, folder.id, uidvalidity).map_err(db)?;
     let mut known = queue::dates(connection, folder.id, uidvalidity).map_err(db)?;
+    let queued: BTreeSet<Uid> = known.keys().copied().collect();
     let before = folder
         .progress
         .filter(|progress| progress.uidvalidity == uidvalidity);
@@ -435,6 +466,7 @@ async fn list_folder<S: MailSource, C: AsyncFnMut() -> Result<S, ImapError>>(
             uidvalidity,
             listed,
             stored: snapshot_stored,
+            queued,
             complete,
             unidentified,
             highest_modseq: examined.highest_modseq,

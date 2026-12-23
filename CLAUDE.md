@@ -1,13 +1,15 @@
 # Project Context & Goal
 
-Mailroost is a local mail client for macOS for people and AI agents. Stage 1 delivers one command, `mailroost`: add a Gmail or IMAP account, download the mail history into an encrypted local database, then search and read it offline. Stage 1 never changes anything on the mail server.
+Mailroost is a local mail client for macOS for people and AI agents. Stage 1 delivers one command, `mailroost`: add a Gmail or IMAP account, download the mail history into an encrypted local database, then search and read it offline. Stage 2 adds a background daemon, an MCP server for agents and drafts. The only thing Mailroost changes on the mail server is a draft; it never sends mail.
 
 Core crates:
 - **`mailroost-core`** - accounts, secrets, encrypted database, IMAP, MIME parsing, synchronization, search.
-- **`mailroost-cli`** - the `mailroost` binary, a thin layer over `mailroost-core`.
+- **`mailroost-cli`** - the `mailroost` binary, a thin layer over the daemon client; also starts the daemon and the MCP server.
+- **`mailroost-daemon`** - the daemon: socket protocol, client, server, synchronization schedule.
+- **`mailroost-mcp`** - MCP server on standard input and output, a client of the daemon in the `agent` role.
 - **`mailroost-testkit`** - fake IMAP server and test certificates; dev-dependency only.
 
-Out of scope in stage 1: daemon, MCP, drafts, sending, windowed app, attachment download, threading, agent permissions, OAuth, Outlook, account removal or editing, release publishing and signing.
+Out of scope in stage 2: sending, windowed app, notifications, marking, archiving or deleting mail, attachments in drafts, attachment download, deleting drafts, separate read and write permissions, agent activity log, parallel account synchronization, OAuth, Outlook, account removal, release publishing and signing.
 
 # Tech Stack
 
@@ -23,6 +25,8 @@ Main libraries; versions shared by several crates live in `[workspace.dependenci
 - Secrets: `keyring-core` 1.1.0, `apple-native-keyring-store` 1.0.3 (macOS only).
 - IMAP and TLS: `async-imap` 0.12.0 (`default-features = false`, `runtime-tokio`; its default is `async-std`), `imap-proto` 0.17, `tokio-rustls` 0.26.6, `rustls` >= 0.23.46, `rustls-platform-verifier` 0.7.1.
 - MIME: `mail-parser` =1.0.6 (`full_encoding`).
+- MCP: `rmcp` 3.17.0 (`server`, `transport-io`); its tokio runtime needs `enable_time()`, otherwise it panics after the first replies.
+- Composing drafts: `mail-builder` 2.0.2 (`default-features = false`; the default writes the host name into the mail).
 - CLI: `clap` 4.6, `serde`, `serde_json`, `rpassword` 7.5.
 - Logging: `log` with `max_level_debug` and `release_max_level_debug`; without them `async-imap` logs the password at TRACE.
 - Tests: `rcgen` 0.14.12, `testcontainers` 0.29.2 with Dovecot 2.4.5.
@@ -31,6 +35,8 @@ Main libraries; versions shared by several crates live in `[workspace.dependenci
 
 ```
 crates/core/       # library: all behavior
+crates/daemon/     # background daemon and its client
+crates/mcp/        # MCP server
 crates/cli/        # `mailroost` binary
 crates/testkit/    # test support only
 .github/           # CI and Dependabot
@@ -40,13 +46,15 @@ deny.toml          # licenses, advisories, bans, sources
 Modules in `crates/core/src/`:
 - `secret_store/` - `SecretStore` interface, macOS keychain and in-memory implementations.
 - `db/` - the only way to open the database, migrations in `db/migrations/`, row mapping.
-- `imap/` - read-only IMAP session behind `MailSource`.
+- `imap/` - read-only IMAP session behind `MailSource`; `imap/drafts.rs` is the only code that changes the server, behind `DraftStore`.
 - `mime/` - body and charset decoding.
 - `sync/` - synchronization; owns transactions and ordering.
 - `search/` - builds FTS5 queries.
+- `drafts/` - creates and replaces drafts; owns the order of server and database changes.
 
 Dependency direction:
-- `cli` -> `core`. `core` never depends on `cli`.
+- `cli` -> `mcp` -> `daemon` -> `core`; `cli` may also use `daemon` and `core` directly. Never the other way.
+- Only the daemon process opens the database, the keychain and mail connections. The CLI and MCP go through its socket.
 - `testkit` appears only under `[dev-dependencies]`.
 - `db/` maps objects to rows and back; it makes no synchronization decisions.
 - `main` stays a thin wrapper over a library function that takes the secret store, an extra certificate authority and the data directory. Tests call that function; the released binary exposes no such switches.
@@ -95,9 +103,13 @@ Do:
 
 Don't:
 - Connect to the maintainer's real mailbox without explicit permission.
-- Send any IMAP command that changes the server: no `SELECT`, `STORE`, `EXPUNGE`, `APPEND`, `COPY`, `MOVE`, and no `BODY[]` without `PEEK`. Folders are opened with `EXAMINE`.
+- Send any IMAP command that changes the server: no `SELECT`, `STORE`, `EXPUNGE`, `APPEND`, `COPY`, `MOVE`, and no `BODY[]` without `PEEK`. Folders are opened with `EXAMINE`. One exception: `imap/drafts.rs` may use `APPEND` with `\Draft`, `SELECT` of the drafts folder and `UID MOVE` of one draft to trash. `STORE` and `EXPUNGE` stay forbidden there too.
+- Rely on the CLI or the MCP server to limit an agent. The daemon enforces the `agent` role, and an account without agent access gets the same answer as one that does not exist.
+- Let the background synchronization set `allow_mass_delete`.
+- Open a TCP port; the daemon listens on a Unix socket only.
+- Put CR, LF or NUL from a mail into a header; `mail-builder` writes message ids unchanged.
 - Treat anything but the server's final tagged `OK` as success, or advance sync progress after an interrupted reply.
-- Create or open an unencrypted database, or create a new one when the file exists but its key is missing.
+- Create or open an unencrypted database, or create a new one when the file exists but its key is missing. One exception: `db/words.rs` counts the words of an agent's search in an empty in-memory SQLite database; it never holds mail and never touches the disk.
 - Write passwords or the database key to a file, a command-line argument, a log or an error message. Mail content never goes to logs or errors.
 - Add a switch that disables certificate verification.
 - Pass user text straight into FTS5 `MATCH`; quote the words and bind them.

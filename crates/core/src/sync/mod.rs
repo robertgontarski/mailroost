@@ -14,6 +14,11 @@
 //! and the old copies are removed only after that. Until then both are stored. A message the
 //! server lists and does not send is asked for again by the next run.
 //!
+//! A quick pass takes only the mail above the highest UID of every synchronized folder, and on
+//! plain IMAP with CONDSTORE the flags that changed. It removes nothing, and leaves a folder that
+//! is new, or counts its UIDs anew, to the full run. It can run while a full run is paused between
+//! two batches.
+//!
 //! A folder renamed on a plain IMAP server is a new folder, downloaded under the limit, beside a
 //! vanished one. The vanished one is removed like any other, unless a message that could not be
 //! downloaded has the date of one of its messages.
@@ -21,20 +26,26 @@
 mod download;
 mod error;
 mod folders;
-mod lock;
+pub(crate) mod lock;
 mod message;
 mod plan;
+mod quick;
 mod refresh;
 mod remote;
 mod removal;
 
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+
 use crate::db::Database;
-use crate::db::accounts::{self, AccountKind, AccountRowId, SyncLimit};
+use crate::db::accounts::{self, Account, AccountKind, AccountRowId, SyncLimit};
+use crate::db::mailboxes::MailboxUid;
 use crate::db::queue::{self, QueueErrorCode, QueueState};
 use crate::imap::{ImapError, MailSource};
 
 pub use error::SyncError;
 pub use folders::{Folder, SkipReason, classify};
+pub use quick::{FullPassReason, QuickSummary};
 
 use remote::Remote;
 
@@ -155,6 +166,63 @@ impl From<FailureCode> for QueueErrorCode {
     }
 }
 
+/// A full run between two batches, with nothing in flight and the lock still held.
+pub struct Paused<'a> {
+    database: &'a mut Database,
+    // why: the full run downloads these itself, and fails when another pass took one off the queue
+    taken: &'a BTreeMap<MailboxUid, Option<i64>>,
+}
+
+impl Paused<'_> {
+    pub fn database(&self) -> &Database {
+        self.database
+    }
+
+    pub(crate) fn database_mut(&mut self) -> &mut Database {
+        self.database
+    }
+
+    /// [`quick_sync_account`] under the lock of the paused run, for this or any other account.
+    pub async fn quick_sync<S: MailSource>(
+        &mut self,
+        account: AccountRowId,
+        connect: impl AsyncFnMut() -> Result<S, ImapError>,
+    ) -> Result<QuickSummary, SyncError> {
+        quick::run(self.database, account, connect, self.taken).await
+    }
+}
+
+async fn pause(
+    database: &mut Database,
+    taken: &BTreeMap<MailboxUid, Option<i64>>,
+    between: &mut impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
+) -> Result<(), SyncError> {
+    match between(Paused { database, taken }).await {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(SyncError::Stopped),
+    }
+}
+
+fn find_account(database: &Database, account: AccountRowId) -> Result<Account, SyncError> {
+    accounts::list(database.connection())?
+        .into_iter()
+        .find(|found| found.row_id == account)
+        .ok_or(SyncError::UnknownAccount)
+}
+
+/// Downloads the mail that arrived in the synchronized folders of the account, and on plain IMAP
+/// takes over changed flags. Removes nothing. Nothing changes on the server.
+///
+/// `connect` is as for [`sync_account`], and the two exclude each other through the same lock.
+pub async fn quick_sync_account<S: MailSource>(
+    database: &mut Database,
+    account: AccountRowId,
+    connect: impl AsyncFnMut() -> Result<S, ImapError>,
+) -> Result<QuickSummary, SyncError> {
+    let _lock = lock::acquire(database.directory())?;
+    quick::run(database, account, connect, &BTreeMap::new()).await
+}
+
 /// Brings the stored mail of the account up to date with the server. Nothing changes on the server.
 ///
 /// `connect` returns a logged-in source; it is called again after every failed request, because a
@@ -164,13 +232,25 @@ pub async fn sync_account<S: MailSource>(
     account: AccountRowId,
     connect: impl AsyncFnMut() -> Result<S, ImapError>,
     options: &SyncOptions,
+    progress: impl FnMut(Progress),
+) -> Result<SyncSummary, SyncError> {
+    let go_on = async |_: Paused<'_>| ControlFlow::Continue(());
+    sync_account_pausing(database, account, connect, options, progress, go_on).await
+}
+
+/// [`sync_account`] that calls `between` between the batches of the download and of the comparison
+/// of flags and labels. `Break` ends the run with [`SyncError::Stopped`]: like any run that ends
+/// early it removes nothing, and what it stored stays.
+pub async fn sync_account_pausing<S: MailSource>(
+    database: &mut Database,
+    account: AccountRowId,
+    connect: impl AsyncFnMut() -> Result<S, ImapError>,
+    options: &SyncOptions,
     mut progress: impl FnMut(Progress),
+    mut between: impl AsyncFnMut(Paused<'_>) -> ControlFlow<()>,
 ) -> Result<SyncSummary, SyncError> {
     let _lock = lock::acquire(database.directory())?;
-    let account = accounts::list(database.connection())?
-        .into_iter()
-        .find(|found| found.row_id == account)
-        .ok_or(SyncError::UnknownAccount)?;
+    let account = find_account(database, account)?;
     let gmail = account.kind == AccountKind::Gmail;
 
     let mut remote = Remote::new(connect);
@@ -190,11 +270,11 @@ pub async fn sync_account<S: MailSource>(
     } = download::run(
         database,
         &mut remote,
-        account.row_id,
-        gmail,
+        (account.row_id, gmail),
         &planned,
-        &mut summary,
-        &mut progress,
+        None,
+        (&mut summary, &mut progress),
+        &mut between,
     )
     .await?;
     let compared = refresh::run(
@@ -204,6 +284,7 @@ pub async fn sync_account<S: MailSource>(
         &planned.folders,
         &mut changed,
         &mut summary,
+        &mut between,
     )
     .await?;
     let removal = removal::Removal {

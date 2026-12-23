@@ -2,5 +2,6 @@
 
 mod commands;
 mod leak;
+mod mcp;
 mod output_safety;
 mod rig;

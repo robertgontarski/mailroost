@@ -11,6 +11,10 @@ pub enum Command {
     Examine,
     Search,
     Fetch,
+    Idle,
+    Append,
+    Select,
+    Move,
     Logout,
 }
 
@@ -109,6 +113,18 @@ pub struct ImapError {
 }
 
 impl ImapError {
+    /// Whether the server refused the password itself. A refused login with a code that names a
+    /// passing trouble is worth another try; any other one, with no code or an unknown one, is
+    /// not, so that the server does not lock the account.
+    pub fn refuses_password(&self) -> bool {
+        use ServerCode as C;
+        self.kind == ImapErrorKind::LoginRefused
+            && !matches!(
+                self.code,
+                Some(C::InUse | C::Limit | C::ServerBug | C::Throttled | C::Unavailable)
+            )
+    }
+
     pub(super) fn new(command: Command, kind: ImapErrorKind) -> Self {
         Self {
             command,
@@ -127,6 +143,10 @@ impl fmt::Display for ImapError {
             Command::Examine => "opening a folder",
             Command::Search => "searching a folder",
             Command::Fetch => "downloading messages",
+            Command::Idle => "waiting for new mail",
+            Command::Append => "saving a draft",
+            Command::Select => "opening the drafts folder for a change",
+            Command::Move => "moving a draft to the trash",
             Command::Logout => "logging out",
         };
         write!(f, "{request} failed: ")?;
@@ -156,3 +176,36 @@ impl fmt::Display for ImapError {
 }
 
 impl Error for ImapError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused_with(code: Option<&str>) -> bool {
+        let mut error = ImapError::new(Command::Login, ImapErrorKind::LoginRefused);
+        error.code = code.and_then(|code| ServerCode::from_token(code.as_bytes()));
+        error.refuses_password()
+    }
+
+    #[test]
+    fn a_passing_trouble_is_not_taken_for_a_refused_password() {
+        for code in ["INUSE", "LIMIT", "SERVERBUG", "THROTTLED", "UNAVAILABLE"] {
+            assert!(!refused_with(Some(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn any_other_refused_login_is_a_refused_password() {
+        assert!(refused_with(None));
+        for code in [
+            "AUTHENTICATIONFAILED",
+            "AUTHORIZATIONFAILED",
+            "CONTACTADMIN",
+            "EXPIRED",
+            "PRIVACYREQUIRED",
+            "X-UNKNOWN",
+        ] {
+            assert!(refused_with(Some(code)), "{code}");
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Which folders are synchronized, and what a damaged message does to the others.
 
 use mailroost_core::db::accounts::AccountKind;
-use mailroost_core::search::{SearchOutcome, SearchRequest, search};
+use mailroost_core::search::{AccountScope, SearchOutcome, SearchRequest, search};
 use mailroost_core::sync::{HoldReason, SkipReason};
 use mailroost_testkit::{Action, Fault, Folder, Message, Structure};
 
@@ -280,7 +280,7 @@ fn a_mail_with_only_html_is_found_by_its_visible_words_and_by_nothing_hidden() {
             text,
             ..SearchRequest::default()
         };
-        match search(client.database.connection(), &request) {
+        match search(client.database.connection(), &request, AccountScope::All) {
             Ok(SearchOutcome::Found(results)) => results.hits.len(),
             _ => panic!("no search for {text}"),
         }

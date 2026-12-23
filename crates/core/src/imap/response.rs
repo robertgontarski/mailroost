@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 
+use async_imap::imap_proto::rfc4315::UidSetMember;
 use async_imap::imap_proto::{
     AttributeValue, BodyContentCommon, BodyContentSinglePart, BodyStructure, Capability,
     ContentEncoding, MailboxDatum, MessageSection, NameAttribute, Response, ResponseCode,
@@ -169,10 +170,18 @@ pub(super) enum Untagged {
     List(Option<ListedMailbox>),
     Search(Vec<u32>),
     Exists(u32),
+    Expunge,
     UidValidity(u32),
     UidNext(u32),
     HighestModSeq(u64),
     Fetch(Box<RawFetch>),
+    /// `APPENDUID` or `COPYUID` that names exactly one message.
+    Placed {
+        /// The UID it was copied from; `None` for `APPENDUID`.
+        source: Option<u32>,
+        uid_validity: u32,
+        uid: u32,
+    },
     Other,
 }
 
@@ -244,14 +253,39 @@ pub(super) fn convert(response: &Response<'_>) -> Untagged {
         ),
         Response::MailboxData(MailboxDatum::Search(uids)) => Untagged::Search(uids.clone()),
         Response::MailboxData(MailboxDatum::Exists(count)) => Untagged::Exists(*count),
+        Response::Expunge(_) => Untagged::Expunge,
         Response::Data { outcome, .. } => match outcome.code {
             Some(ResponseCode::UidValidity(value)) => Untagged::UidValidity(value),
             Some(ResponseCode::UidNext(value)) => Untagged::UidNext(value),
             Some(ResponseCode::HighestModSeq(value)) => Untagged::HighestModSeq(value),
-            _ => Untagged::Other,
+            ref code => placed(code.as_ref()).unwrap_or(Untagged::Other),
         },
         Response::Fetch(_, attributes) => Untagged::Fetch(Box::new(fetch(attributes))),
         _ => Untagged::Other,
+    }
+}
+
+pub(super) fn placed(code: Option<&ResponseCode<'_>>) -> Option<Untagged> {
+    match code? {
+        ResponseCode::AppendUid(uid_validity, uids) => Some(Untagged::Placed {
+            source: None,
+            uid_validity: *uid_validity,
+            uid: single(uids)?,
+        }),
+        ResponseCode::CopyUid(uid_validity, from, to) => Some(Untagged::Placed {
+            source: Some(single(from)?),
+            uid_validity: *uid_validity,
+            uid: single(to)?,
+        }),
+        _ => None,
+    }
+}
+
+fn single(set: &[UidSetMember]) -> Option<u32> {
+    match set {
+        [UidSetMember::Uid(uid)] => Some(*uid),
+        [UidSetMember::UidRange(range)] if range.start() == range.end() => Some(*range.start()),
+        _ => None,
     }
 }
 

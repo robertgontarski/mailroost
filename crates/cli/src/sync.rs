@@ -2,14 +2,13 @@
 
 use std::io::{self, Write};
 
-use mailroost_core::db::Database;
-use mailroost_core::db::accounts::{Account, AccountKind, SyncLimit};
-use mailroost_core::sync::{
-    Held, HoldReason, Progress, SkipReason, SyncError, SyncOptions, SyncSummary, sync_account,
+use mailroost_core::db::accounts;
+use mailroost_daemon::protocol::{
+    AccountKind, Held, HoldReason, Progress, Request, Response, SkipReason, SyncLimit, SyncSummary,
 };
 
-use crate::account::{connect, runtime, server, stored_password};
 use crate::args::SyncArgs;
+use crate::connection::{self, Daemon};
 use crate::failure::{self, Failure};
 use crate::terminal;
 use crate::{Context, Exit};
@@ -18,102 +17,137 @@ const PROGRESS_LINES: u64 = 20;
 const PROGRESS_STEP: u64 = 50;
 
 pub(crate) fn run(context: &mut Context<'_>, arguments: &SyncArgs) -> Result<Exit, Failure> {
-    let options = SyncOptions {
+    let request = Request::Sync {
         limit: limit(arguments),
         allow_mass_delete: arguments.allow_mass_delete,
     };
-    let mut database = crate::open(context)?;
+    let mut daemon = Daemon::connect(context)?;
+    daemon.send(&request)?;
     let mut exit = Exit::Success;
-    for account in crate::all_accounts(&database)? {
-        let name = terminal::line(&format!("{} on {}", account.login, account.host));
-        // why: the synchronization goes on when nobody reads its progress
-        let _ = writeln!(context.err, "Synchronizing {name}");
-        match account_run(context, &mut database, &account, &options) {
-            Ok(summary) => {
+    // why: the account whose run is under way, between its start and its outcome
+    let mut current: Option<(String, AccountKind, Shown)> = None;
+    loop {
+        let response = match daemon.receive() {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some((_, _, shown)) = &current {
+                    shown.stopped(context.err);
+                }
+                return Err(error);
+            }
+        };
+        match response {
+            Response::SyncStarted(account) => {
+                let name = terminal::line(&format!("{} on {}", account.login, account.host));
+                // why: the synchronization goes on when nobody reads its progress
+                let _ = writeln!(context.err, "Synchronizing {name}");
+                current = Some((name, account.kind, Shown::default()));
+            }
+            Response::SyncWaiting => {
+                let _ = writeln!(
+                    context.err,
+                    "  waiting for a synchronization that is under way"
+                );
+            }
+            Response::SyncProgress(progress) => {
+                if let Some((_, _, shown)) = &mut current {
+                    shown.progress(context.err, progress);
+                }
+            }
+            Response::SyncFinished(summary) => {
+                let Some((name, kind, _)) = current.take() else {
+                    return Err(connection::unexpected());
+                };
                 exit = exit.worse(outcome(&summary));
-                if let Err(error) = print(context.out, &name, account.kind, &summary)
+                if let Err(error) = print(context.out, &name, kind, &summary)
                     && error.kind() != io::ErrorKind::BrokenPipe
                 {
                     return Err(error.into());
                 }
             }
-            Err(Failure::Command {
-                exit: failed,
-                message,
-            }) => {
-                failure::report(context.err, &format!("{name}: {message}"));
-                exit = exit.worse(failed);
+            Response::AccountFailed { failure, .. } => {
+                let Some((name, _, shown)) = current.take() else {
+                    return Err(connection::unexpected());
+                };
+                shown.stopped(context.err);
+                if let Failure::Command {
+                    exit: failed,
+                    message,
+                } = failure.into()
+                {
+                    failure::report(context.err, &format!("{name}: {message}"));
+                    exit = exit.worse(failed);
+                }
             }
-            Err(error) => return Err(error),
+            Response::Done => {
+                // why: an account that was started and has no outcome was not synchronized
+                return match current {
+                    None => Ok(exit),
+                    Some(_) => Err(Failure::new(
+                        Exit::Failure,
+                        "the synchronization was stopped before it finished",
+                    )),
+                };
+            }
+            _ => return Err(connection::unexpected()),
         }
     }
-    Ok(exit)
 }
 
 fn limit(arguments: &SyncArgs) -> Option<SyncLimit> {
-    if let Some(count) = arguments.limit {
-        Some(SyncLimit::Newest(count))
+    let limit = if let Some(count) = arguments.limit {
+        Some(accounts::SyncLimit::Newest(count))
     } else if let Some(date) = arguments.since {
-        Some(SyncLimit::Since(date))
+        Some(accounts::SyncLimit::Since(date))
     } else {
-        arguments.full.then_some(SyncLimit::Full)
-    }
+        arguments.full.then_some(accounts::SyncLimit::Full)
+    };
+    limit.map(SyncLimit::from)
 }
 
-fn account_run(
-    context: &mut Context<'_>,
-    database: &mut Database,
-    account: &Account,
-    options: &SyncOptions,
-) -> Result<SyncSummary, Failure> {
-    let password = stored_password(context, account)?;
-    let server = server(context, &account.host, account.port);
-    let connect = async || connect(&server, &account.login, &password).await;
-    let err = &mut *context.err;
-    let mut handled = None;
-    let mut next_line = 0;
-    let mut reconnecting = false;
-    let progress = |progress| {
+/// What the progress lines of one account have said so far.
+#[derive(Default)]
+struct Shown {
+    handled: Option<(u64, u64)>,
+    next_line: u64,
+    reconnecting: bool,
+}
+
+impl Shown {
+    fn progress(&mut self, err: &mut dyn Write, progress: Progress) {
         let line = match progress {
             Progress::Listing { folder } => {
                 Some(format!("reading folder {}", terminal::line(&folder)))
             }
             Progress::Queued { total } => {
-                handled = Some((0, total));
+                self.handled = Some((0, total));
                 Some(format!("messages to download: {total}"))
             }
             Progress::Downloaded { done, total } => {
-                handled = Some((done, total));
-                (done >= next_line || done == total).then(|| {
-                    next_line = done + (total / PROGRESS_LINES).max(PROGRESS_STEP);
+                self.handled = Some((done, total));
+                (done >= self.next_line || done == total).then(|| {
+                    self.next_line = done + (total / PROGRESS_LINES).max(PROGRESS_STEP);
                     format!("downloaded {done} of {total}")
                 })
             }
             // why: halving a failing batch reconnects many times in a row, and once says it
-            Progress::Reconnecting => (!reconnecting).then(|| "connecting again".to_owned()),
+            Progress::Reconnecting => (!self.reconnecting).then(|| "connecting again".to_owned()),
         };
         if let Some(line) = line {
-            reconnecting = line == "connecting again";
+            self.reconnecting = line == "connecting again";
             // why: a failed write of a progress line must not stop the download
             let _ = writeln!(err, "  {line}");
         }
-    };
-    let result = runtime()?.block_on(sync_account(
-        database,
-        account.row_id,
-        connect,
-        options,
-        progress,
-    ));
-    result.map_err(|error: SyncError| {
-        if let Some((done, total)) = handled {
+    }
+
+    fn stopped(&self, err: &mut dyn Write) {
+        if let Some((done, total)) = self.handled {
             let _ = writeln!(
-                context.err,
+                err,
                 "  stopped after {done} of {total} queued messages; what was stored is kept"
             );
         }
-        error.into()
-    })
+    }
 }
 
 fn outcome(summary: &SyncSummary) -> Exit {

@@ -1,6 +1,8 @@
-//! Read-only access to an IMAP server.
+//! Access to an IMAP server. [`MailSource`] changes nothing there; the only changes are those of
+//! [`DraftStore`].
 
 mod date;
+mod drafts;
 mod error;
 mod guard;
 mod names;
@@ -13,9 +15,15 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::time::Duration;
 
+use tokio::task::AbortHandle;
+
 use crate::secret_store::Secret;
 
+pub use drafts::{
+    DraftError, DraftKey, DraftMessage, DraftRefusal, DraftStore, DraftUid, ImapDrafts, TrashUid,
+};
 pub use error::{Command, ImapError, ImapErrorKind, ServerCode};
+pub(crate) use names::{USUAL_TRASH, is_one_of, usual_leaf};
 pub use request::{FetchRequest, MailboxName, PartNumber, SearchCriteria, Section, Uid, UidSet};
 pub use response::{
     BodyPart, Capabilities, ExaminedMailbox, Fetched, FetchedMessage, ListedMailbox,
@@ -76,6 +84,38 @@ impl Default for Timeouts {
             command: Duration::from_secs(600),
         }
     }
+}
+
+/// The durations of one `IDLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleTimings {
+    /// How long one `IDLE` lasts before it is ended to be started again. Also the longest a dead
+    /// connection goes unnoticed, `reply` aside.
+    pub renewal: Duration,
+    /// Each answer the server owes: to the start of `IDLE` and to `DONE`.
+    pub reply: Duration,
+}
+
+impl Default for IdleTimings {
+    fn default() -> Self {
+        Self {
+            renewal: Duration::from_secs(9 * 60),
+            reply: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Why a wait for changes ended. The session stays open in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleOutcome {
+    /// The server announced that the examined folder changed.
+    Changed,
+    /// Nothing happened for `IdleTimings::renewal`; wait again.
+    RenewalDue,
+    /// The caller asked to stop. `changed` keeps an announcement that arrived all the same.
+    Stopped { changed: bool },
+    /// The server cannot `IDLE`; the folder has to be looked at from time to time.
+    Unsupported,
 }
 
 /// How much memory the server can make this client use.
@@ -150,6 +190,9 @@ impl ImapSource {
             let responses = connection.run(command, &line).await;
             (connection, responses)
         });
+        // why: nothing is changed by a request of this source, and a caller that gave up would
+        // otherwise leave the connection open for as long as a command may take
+        let _abort = AbortOnDrop(task.abort_handle());
         let (connection, responses) = task
             .await
             .map_err(|_| ImapError::new(command, ImapErrorKind::Panic))?;
@@ -160,12 +203,50 @@ impl ImapSource {
         Ok(responses)
     }
 
+    /// Waits until the examined folder changes, the renewal is due or `stop` completes.
+    ///
+    /// Call it right after `examine`, and again after each wait: announcements that arrived in
+    /// between are reported by the next call. `stop` is watched only until the wait is over, so
+    /// its cause has to stay visible to the caller. Dropping the returned future closes the
+    /// session.
+    pub async fn idle(
+        &mut self,
+        timings: IdleTimings,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<IdleOutcome, ImapError> {
+        let command = Command::Idle;
+        let mut connection = self
+            .connection
+            .take()
+            .ok_or(ImapError::new(command, ImapErrorKind::NotConnected))?;
+        let task = tokio::spawn(async move {
+            let outcome = connection.idle(timings, stop).await;
+            (connection, outcome)
+        });
+        // why: a wait lasts minutes, too long to leave running for a caller that gave up
+        let _abort = AbortOnDrop(task.abort_handle());
+        let (connection, outcome) = task
+            .await
+            .map_err(|_| ImapError::new(command, ImapErrorKind::Panic))?;
+        let outcome = outcome?;
+        self.connection = Some(connection);
+        Ok(outcome)
+    }
+
     /// Closes the session when a successful answer does not hold what it has to.
     fn require<T>(&mut self, command: Command, value: Option<T>) -> Result<T, ImapError> {
         value.ok_or_else(|| {
             self.connection = None;
             ImapError::new(command, ImapErrorKind::Protocol)
         })
+    }
+}
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
