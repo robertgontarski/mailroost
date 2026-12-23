@@ -1,3 +1,5 @@
+![Mailroost: Ferris the crab and envelopes with beaks sit on a wire like birds while one more envelope flies in](assets/banner.svg)
+
 # Mailroost
 
 Mailroost is a local mail client for macOS, meant for people and AI agents. The `mailroost` command
@@ -291,3 +293,6 @@ yourself.
 
 Licensed under either [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at
 your option. Notices for bundled third-party code are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+
+Mailroost is written in Rust. The crab in the banner is a redrawn Ferris, the unofficial Rust mascot,
+which [Karen Rustad Tölva](https://rustacean.net/) released into the public domain (CC0).
