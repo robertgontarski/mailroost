@@ -1,0 +1,77 @@
+Third-party notices for Mailroost
+
+This file covers the C code of the database engine that is compiled into the
+mailroost binary. It is NOT a complete list of the licences of everything the
+binary contains; see "Before a binary release" below.
+
+
+SQLCipher 4.20.0
+================
+
+Source: https://github.com/sqlcipher/sqlcipher, taken from the Rust crate
+sqlcipher-src 420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2.
+
+The licence below is the file sqlcipher/LICENSE-sqlcipher of that crate.
+
+----- begin SQLCipher licence -----
+Copyright (c) 2025, ZETETIC LLC
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the ZETETIC LLC nor the
+      names of its contributors may be used to endorse or promote products
+      derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY ZETETIC LLC ''AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL ZETETIC LLC BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+----- end SQLCipher licence -----
+
+
+SQLite 3.54.1
+=============
+
+SQLCipher is a modified version of SQLite (https://sqlite.org). SQLite is in the
+public domain. Its source files carry this notice in place of a licence:
+
+    The author disclaims copyright to this source code.  In place of
+    a legal notice, here is a blessing:
+
+       May you do good and not evil.
+       May you find forgiveness for yourself and forgive others.
+       May you share freely, never taking more than you give.
+
+
+Not compiled into the macOS build
+=================================
+
+The sqlcipher-src crate also ships LibTomCrypt. The macOS build of Mailroost
+does not compile it: SQLCipher uses Apple's CommonCrypto there.
+
+
+Before a binary release
+=======================
+
+Mailroost is distributed as source only. Anyone who distributes a binary has to
+add at least:
+
+- the licence texts and copyright notices of every Rust crate linked into it
+  (Cargo.lock lists the versions; deny.toml lists the accepted licence kinds),
+- the licences of the C and assembly code bundled by those crates, such as
+  AWS-LC in aws-lc-sys,
+- the notices for the Rust standard library.
+
+This list has not been checked for completeness.

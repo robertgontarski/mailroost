@@ -1,0 +1,14 @@
+From: anna@example.com
+Subject: Ucięta
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+Pierwsza część jest cała.
+--b
+Content-Type: application/octet-stream; name="dane.bin"
+Content-Transfer-Encoding: base64
+
+AAECAwQF

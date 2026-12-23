@@ -1,0 +1,225 @@
+//! Synchronization of one account: decides what to download, in which order, and what one
+//! transaction holds.
+//!
+//! A run lists every folder in full and queues what is new, downloads the queue (newest mail
+//! first, one transaction per batch), then compares flags and labels, and removes at the end what
+//! is gone from the server. A run that ends early removes nothing. CONDSTORE shortens only the
+//! comparison of flags: it says nothing about removed mail.
+//!
+//! The limit of the account decides about old mail and about a folder that is planned for the
+//! first time or again; mail that arrives later is always downloaded.
+//!
+//! When a folder's `UIDVALIDITY` changes, its Gmail messages are found again by `X-GM-MSGID` and
+//! keep their ids. Plain IMAP has no such identity: the folder is downloaded anew under new ids,
+//! and the old copies are removed only after that. Until then both are stored. A message the
+//! server lists and does not send is asked for again by the next run.
+//!
+//! A folder renamed on a plain IMAP server is a new folder, downloaded under the limit, beside a
+//! vanished one. The vanished one is removed like any other, unless a message that could not be
+//! downloaded has the date of one of its messages.
+
+mod download;
+mod error;
+mod folders;
+mod lock;
+mod message;
+mod plan;
+mod refresh;
+mod remote;
+mod removal;
+
+use crate::db::Database;
+use crate::db::accounts::{self, AccountKind, AccountRowId, SyncLimit};
+use crate::db::queue::{self, QueueErrorCode, QueueState};
+use crate::imap::{ImapError, MailSource};
+
+pub use error::SyncError;
+pub use folders::{Folder, SkipReason, classify};
+
+use remote::Remote;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncOptions {
+    /// Replaces the remembered limit of the account; `None` keeps it. A new limit also gives the
+    /// mails that failed earlier another try.
+    pub limit: Option<SyncLimit>,
+    /// Removes also what is held back as a mass removal, in every folder of the account.
+    pub allow_mass_delete: bool,
+}
+
+/// Why messages the server no longer has stay stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldReason {
+    /// The server listed nothing.
+    EmptyList,
+    /// More than 1000 messages, or more than 5 that are over 10% of the folder.
+    TooMany,
+    /// A list is shorter than its folder said it is, or a Gmail message on it could not be
+    /// matched against the stored mail that lost its position. A vanished folder waits for the
+    /// lists of all the others.
+    IncompleteList,
+    /// Waiting for queued messages, which may replace these.
+    DownloadPending,
+    /// Some replacements could not be downloaded.
+    DownloadFailed,
+}
+
+impl HoldReason {
+    /// Whether [`SyncOptions::allow_mass_delete`] removes what is held for this reason.
+    pub fn can_be_allowed(self) -> bool {
+        matches!(self, Self::EmptyList | Self::TooMany | Self::DownloadFailed)
+    }
+}
+
+/// A removal that was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub folder: String,
+    pub messages: u64,
+    pub reason: HoldReason,
+}
+
+/// What a run is doing. Holds nothing that comes from a mail, only folder names and counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Listing {
+        folder: String,
+    },
+    /// Planning is over and this many messages wait for download.
+    Queued {
+        total: u64,
+    },
+    /// `done` messages of `total` are stored, given up or gone from the server.
+    Downloaded {
+        done: u64,
+        total: u64,
+    },
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    /// Messages stored by this run.
+    pub downloaded: u64,
+    /// Of those, how many could not be read in full.
+    pub partial: u64,
+    /// Positions of a message that was already stored, now linked to it (Gmail).
+    pub linked: u64,
+    /// Queued messages the server no longer had.
+    pub gone: u64,
+    /// Messages this run gave up on.
+    pub failed: u64,
+    /// Messages of the account that are given up, from this run and earlier ones.
+    pub failed_total: u64,
+    /// Messages still queued, for a later run.
+    pub left: u64,
+    pub skipped_folders: Vec<(String, SkipReason)>,
+    /// Stored messages whose flags or labels changed.
+    pub updated: u64,
+    /// Stored messages whose flags or labels the server's answer did not tell.
+    pub unchecked: u64,
+    /// Messages removed because the server no longer has them.
+    pub removed: u64,
+    /// Folders removed because the server no longer has them.
+    pub removed_folders: Vec<String>,
+    /// Removals that were not made, and why.
+    pub held: Vec<Held>,
+    /// Folders whose `UIDVALIDITY` changed since the last run, taken up again by this one.
+    pub rebuilt_folders: Vec<String>,
+    /// Folders whose `UIDVALIDITY` changed during the run; the next one takes them up.
+    pub changed_folders: Vec<String>,
+    /// Folders the server refused to open.
+    pub unopened_folders: Vec<String>,
+}
+
+/// Why a queued message was given up, as stored in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCode {
+    /// The server's metadata for the message cannot be read.
+    Metadata = 1,
+    /// The server refused to send it.
+    Refused = 2,
+    /// The response cannot be read.
+    Response = 3,
+    TooLarge = 4,
+    ParserPanic = 5,
+    /// The program died every time it tried this message.
+    Crashed = 6,
+    /// Neither the structure nor the start of the message can be had.
+    Content = 7,
+}
+
+impl From<FailureCode> for QueueErrorCode {
+    fn from(code: FailureCode) -> Self {
+        Self(code as u16)
+    }
+}
+
+/// Brings the stored mail of the account up to date with the server. Nothing changes on the server.
+///
+/// `connect` returns a logged-in source; it is called again after every failed request, because a
+/// failure closes the session. Only one run per data directory can be active.
+pub async fn sync_account<S: MailSource>(
+    database: &mut Database,
+    account: AccountRowId,
+    connect: impl AsyncFnMut() -> Result<S, ImapError>,
+    options: &SyncOptions,
+    mut progress: impl FnMut(Progress),
+) -> Result<SyncSummary, SyncError> {
+    let _lock = lock::acquire(database.directory())?;
+    let account = accounts::list(database.connection())?
+        .into_iter()
+        .find(|found| found.row_id == account)
+        .ok_or(SyncError::UnknownAccount)?;
+    let gmail = account.kind == AccountKind::Gmail;
+
+    let mut remote = Remote::new(connect);
+    let mut summary = SyncSummary::default();
+    let planned = plan::run(
+        database,
+        &mut remote,
+        &account,
+        options,
+        &mut summary,
+        &mut progress,
+    )
+    .await?;
+    let download::Downloaded {
+        mut changed,
+        withheld,
+    } = download::run(
+        database,
+        &mut remote,
+        account.row_id,
+        gmail,
+        &planned,
+        &mut summary,
+        &mut progress,
+    )
+    .await?;
+    let compared = refresh::run(
+        database,
+        &mut remote,
+        gmail,
+        &planned.folders,
+        &mut changed,
+        &mut summary,
+    )
+    .await?;
+    let removal = removal::Removal {
+        account: account.row_id,
+        gmail,
+        allow_mass_delete: options.allow_mass_delete,
+        planned: &planned,
+        changed: &changed,
+        withheld: &withheld,
+    };
+    removal::run(database, removal, &mut summary)?;
+    refresh::remember(database, &planned.folders, &compared)?;
+    remote.logout().await;
+
+    let connection = database.connection();
+    summary.left = queue::count(connection, account.row_id, QueueState::Pending)?;
+    summary.failed_total = queue::count(connection, account.row_id, QueueState::Failed)?;
+    Ok(summary)
+}

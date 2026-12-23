@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli", "crates/testkit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+log = "0.4"
+rustls = { version = "0.23.46", default-features = false }
+tempfile = "3.27.0"
+tokio = "1"
+tokio-rustls = { version = "0.26.6", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+# why: a parser panic has to end only its own IMAP session task, not the process
+panic = "unwind"
